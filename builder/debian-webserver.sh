@@ -13,14 +13,14 @@ echo "Rust version: $(rustc --version)"
 # the GTK-free graph (localfs no-gtk, panel-core/server, webserver-app) links here.
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/deb/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js webserver deb
+export IC_APP_TYPE=webserver IC_BUILD_TYPE=deb
 
 cargo build -p webserver-app --release
 
 mkdir -p ./bin/webserver-app/release/
 cp $CARGO_TARGET_DIR/release/ice-webserver ./bin/webserver-app/release/ice-webserver
 
-cargo deb -p webserver-app --no-build
+cargo deb -p webserver-app --no-build --deb-version "$VERSION-1"
 
 cp $CARGO_TARGET_DIR/debian/ice-commander-webserver*.deb ./distr
 

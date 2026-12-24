@@ -10,7 +10,7 @@ echo "--- Starting Arch build (console) ---"
 
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/zst/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js console zst
+export IC_APP_TYPE=console IC_BUILD_TYPE=zst
 
 cargo build -p console-app --release
 

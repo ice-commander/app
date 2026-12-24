@@ -30,7 +30,7 @@ echo "--- Starting Android build ---"
 echo "Rust version: $(rustc --version)"
 echo "Java version: $(java -version 2>&1 | head -n 1)"
 
-node ./builder/gen-version.js gui apk
+export IC_APP_TYPE=gui IC_BUILD_TYPE=apk
 
 # The git modes of these lose their exec bit, and build.sh runs fetch-gtk-stack.sh directly.
 chmod +x src/gtk-app/android/fetch-gtk-stack.sh src/gtk-app/android/gradlew

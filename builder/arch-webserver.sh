@@ -10,7 +10,7 @@ echo "--- Starting Arch build (webserver) ---"
 
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/zst/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js webserver zst
+export IC_APP_TYPE=webserver IC_BUILD_TYPE=zst
 
 cargo build -p webserver-app --release
 

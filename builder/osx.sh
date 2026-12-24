@@ -8,8 +8,9 @@ VERSION=$(node -p "require('./package.json').version")
 echo "Rust version: $(rustc --version)"
 echo "Node.js version: $(node --version)"
 
+export IC_APP_TYPE=gui IC_BUILD_TYPE=dmg
+
 # 1. Clean previous build outputs
-node ./builder/gen-version.js gui dmg
 rm -f ./bin/gtk-app/release/ice-commander
 rm -rf ./bin/distr/dmg_stage
 rm -f ./bin/distr/gtkapp-darwin/*.dmg

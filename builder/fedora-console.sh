@@ -11,7 +11,7 @@ echo "Rust version: $(rustc --version)"
 
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/rpm/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js console rpm
+export IC_APP_TYPE=console IC_BUILD_TYPE=rpm
 
 cargo build -p console-app --release
 
@@ -20,7 +20,7 @@ cp $CARGO_TARGET_DIR/release/ice-console ./bin/console-app/release/ice-console
 
 rm -rf $CARGO_TARGET_DIR/generate-rpm
 cd ./src/console-app
-cargo generate-rpm
+cargo generate-rpm -s "version = \"$VERSION\""
 cd ../../
 
 cp $CARGO_TARGET_DIR/generate-rpm/*.rpm ./distr

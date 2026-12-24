@@ -12,7 +12,7 @@ echo "Node.js version: $(node --version)"
 
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/deb/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js gui deb
+export IC_APP_TYPE=gui IC_BUILD_TYPE=deb
 
 cargo build -p ice-commander-gtk --release
 
@@ -20,7 +20,7 @@ mkdir -p ./bin/gtk-app/release/
 cp $CARGO_TARGET_DIR/release/ice-commander ./bin/gtk-app/release/ice-commander
 
 rm -rf $CARGO_TARGET_DIR/debian
-cargo deb -p ice-commander-gtk
+cargo deb -p ice-commander-gtk --deb-version "$VERSION-1"
 
 cp $CARGO_TARGET_DIR/debian/*-gtk_*.deb ./distr
 

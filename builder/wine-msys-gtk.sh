@@ -3,12 +3,14 @@ set -e
 
 cd /home/builder/workdir
 
+VERSION=$(node -p "require('./package.json').version")
+
 
 echo "--- Starting Native Linux Cross-Compilation (Fast!) ---"
 
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/exe/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js gui exe
+export IC_APP_TYPE=gui IC_BUILD_TYPE=exe
 
 cargo build --release \
     --manifest-path /home/builder/workdir/src/gtk-app/Cargo.toml \
@@ -27,9 +29,7 @@ echo "--- Checking the bundle for GPL code ---"
 echo "--- Compiling 64-bit Windows Installer with NSIS natively! ---"
 mkdir -p ./distr
 
-makensis src/gtk-app/setup.nsi
-
-VERSION=$(node -p "require('./package.json').version")
+makensis -DVERSION="$VERSION" src/gtk-app/setup.nsi
 
 SUM=$(md5sum "distr/ice-commander-gtk-${VERSION}-1-win64.exe" | awk '{print $1}')
 [ -n "$SUM" ] || { echo "could not checksum the installer" >&2; exit 1; }

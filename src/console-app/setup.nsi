@@ -1,8 +1,12 @@
 !include "MUI2.nsh"
 !include "x64.nsh"
 
+!ifndef VERSION
+    !error "Pass the version: makensis -DVERSION=x.y.z setup.nsi"
+!endif
+
 Name "Ice Commander Console"
-OutFile "..\\..\\distr\\ice-commander-console-0.8.144-1-win64.exe"
+OutFile "..\\..\\distr\\ice-commander-console-${VERSION}-1-win64.exe"
 InstallDir "$PROGRAMFILES64\Ice Commander Console"
 Target amd64-unicode
 
@@ -64,7 +68,7 @@ Section "Ice Commander Console (Required)" SecMain
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderConsole" "DisplayName" "Ice Commander Console"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderConsole" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderConsole" "DisplayIcon" '"$INSTDIR\ice-console.exe"'
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderConsole" "DisplayVersion" "0.8.144"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderConsole" "DisplayVersion" "${VERSION}"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderConsole" "Publisher" "Ice Commander Project"
 SectionEnd
 

@@ -10,5 +10,8 @@ serde = { version = "1.0", features = ["derive"] }
 # installer.rs restarts the app after an update
 ic-utils = { workspace = true }
 
+[build-dependencies]
+serde_json = "1.0"
+
 [dev-dependencies]
 serde_json = "1.0"

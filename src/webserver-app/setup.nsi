@@ -1,8 +1,12 @@
 !include "MUI2.nsh"
 !include "x64.nsh"
 
+!ifndef VERSION
+    !error "Pass the version: makensis -DVERSION=x.y.z setup.nsi"
+!endif
+
 Name "Ice Commander Web Server"
-OutFile "..\\..\\distr\\ice-commander-webserver-0.8.144-1-win64.exe"
+OutFile "..\\..\\distr\\ice-commander-webserver-${VERSION}-1-win64.exe"
 InstallDir "$PROGRAMFILES64\Ice Commander Web Server"
 Target amd64-unicode
 
@@ -64,7 +68,7 @@ Section "Ice Commander Web Server (Required)" SecMain
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderWebServer" "DisplayName" "Ice Commander Web Server"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderWebServer" "UninstallString" '"$INSTDIR\Uninstall.exe"'
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderWebServer" "DisplayIcon" '"$INSTDIR\ice-webserver.exe"'
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderWebServer" "DisplayVersion" "0.8.144"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderWebServer" "DisplayVersion" "${VERSION}"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\IceCommanderWebServer" "Publisher" "Ice Commander Project"
 SectionEnd
 

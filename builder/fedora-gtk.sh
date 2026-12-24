@@ -12,7 +12,7 @@ echo "Node.js version: $(node --version)"
 
 export CARGO_TARGET_DIR="/home/builder/workdir/bin/distr/rpm/target"
 export CARGO_HOME="/home/builder/workdir/bin/distr/cargo-home-shared"
-node ./builder/gen-version.js gui rpm
+export IC_APP_TYPE=gui IC_BUILD_TYPE=rpm
 
 cargo build -p ice-commander-gtk --release
 
@@ -21,7 +21,7 @@ cp $CARGO_TARGET_DIR/release/ice-commander ./bin/gtk-app/release/ice-commander
 
 rm -rf $CARGO_TARGET_DIR/generate-rpm
 cd ./src/gtk-app
-cargo generate-rpm
+cargo generate-rpm -s "version = \"$VERSION\""
 cd ../../
 
 cp $CARGO_TARGET_DIR/generate-rpm/*.rpm ./distr
