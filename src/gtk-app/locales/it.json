@@ -168,6 +168,7 @@
   "fm.refused_body": "Questi nomi non possono essere scritti qui: %{count}. Gli elementi saltati restano dove sono, con tutto il loro contenuto.",
   "fm.refused_skip": "Saltali",
   "fm.refused_title": "Nomi non consentiti su questo sistema",
+  "fm.retry": "Riprova",
   "fm.scale_status": "Scala: %{files} file, %{dirs} cartelle (%{size})",
   "fm.scanning_items": "Scansione elementi selezionati... (calcolo dimensione)",
   "fm.starting_transfer": "Avvio trasferimento...",

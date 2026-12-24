@@ -168,6 +168,7 @@
   "fm.refused_body": "Ces noms ne peuvent pas être écrits ici : %{count}. Les éléments ignorés restent où ils sont, avec tout leur contenu.",
   "fm.refused_skip": "Les ignorer",
   "fm.refused_title": "Noms interdits sur ce système",
+  "fm.retry": "Réessayer",
   "fm.scale_status": "Échelle: %{files} fichiers, %{dirs} dossiers (%{size})",
   "fm.scanning_items": "Analyse des éléments sélectionnés... (calcul de la taille)",
   "fm.starting_transfer": "Démarrage du transfert...",

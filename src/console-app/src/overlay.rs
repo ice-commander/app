@@ -4,6 +4,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::editor::{draw_editor, Editor};
+use crate::fileops::Checked;
 use crate::sources::{draw_sources, Source};
 use crate::util::centered_rect;
 use crate::view::ViewPane;
@@ -24,6 +25,11 @@ pub(crate) enum Overlay {
     Message {
         title: String,
         body: String,
+    },
+    Transfer {
+        title: String,
+        standing: std::rc::Rc<std::cell::RefCell<transfer_core::unattended::Standing>>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
     Sources {
         items: Vec<Source>,
@@ -51,6 +57,9 @@ impl Overlay {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         match self {
             Overlay::View(pane) => pane.deadline(),
+            Overlay::Transfer { .. } => {
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(100))
+            }
             _ => None,
         }
     }
@@ -62,13 +71,9 @@ pub(crate) enum InputAction {
 }
 
 pub(crate) enum ConfirmAction {
-    Delete {
-        rels: Vec<String>,
-    },
-    Transfer {
-        move_it: bool,
-        items: Vec<(String, String, String)>,
-    },
+    Delete { rels: Vec<String> },
+    Transfer { move_it: bool, paths: Vec<String> },
+    Checked(Box<Checked>),
 }
 
 const HELP_ROWS: &[(&str, &str)] = &[
@@ -229,13 +234,36 @@ pub(crate) fn draw_overlay(f: &mut Frame, overlay: &mut Overlay) {
             "[Enter/Y] Yes   [Esc] No",
             Color::Yellow,
         ),
+        Overlay::Transfer {
+            title, standing, ..
+        } => {
+            let now = standing.borrow();
+            let file = if now.total_files == 0 {
+                "Checking\u{2026}"
+            } else {
+                &now.file
+            };
+            (
+                title.clone(),
+                format!(
+                    "{file:<48.48}\n{} / {}\n{} / {} files",
+                    transfer_core::format_size(now.done_bytes),
+                    transfer_core::format_size(now.total_bytes),
+                    now.done_files,
+                    now.total_files
+                ),
+                "[Esc] Cancel",
+                Color::Yellow,
+            )
+        }
         Overlay::Message { title, body } => {
             (title.clone(), body.clone(), "[Esc] Close", Color::Red)
         }
     };
     let rows = body.split('\n').count().min(usize::from(area.height)) as u16;
     let widest = body.split('\n').map(str::len).max().unwrap_or(0);
-    let width = widest.max(footer.len()).max(title.len()).min(60) as u16 + 4;
+    let room = usize::from(area.width.saturating_sub(8)).max(60);
+    let width = widest.max(footer.len()).max(title.len()).min(room) as u16 + 4;
     let rect = centered_rect(width.max(24), rows.saturating_add(5), area);
     let block = Block::default()
         .borders(Borders::ALL)

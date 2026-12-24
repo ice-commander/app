@@ -1,10 +1,16 @@
+mod on_this_disk;
+pub mod unattended;
+
 use common::AppError;
 use fm_core::names::{folded, Comparison};
-use fm_core::rpc::FileSystemRpc;
-use std::io::{Read, Write};
+use fm_core::rpc::{FileSystemRpc, RemoteFileEntry};
+use on_this_disk::NewFolder;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 const PROGRESS_THROTTLE_MS: u64 = 40;
 const SETID_BITS: u32 = 0o6000;
@@ -62,6 +68,46 @@ pub struct TransferItem {
     pub is_dir: bool,
     pub size: u64,
     pub permissions: Option<u32>,
+    pub modified: Option<SystemTime>,
+}
+
+impl TransferItem {
+    fn on_disk(src_path: &Path, relative_path: String, name: String) -> Self {
+        let own = std::fs::symlink_metadata(src_path);
+        let is_dir = own.as_ref().is_ok_and(|own| own.is_dir());
+        let held = match own {
+            Ok(own) if own.is_symlink() => std::fs::metadata(src_path),
+            own => own,
+        }
+        .ok();
+        Self {
+            src_path: src_path.to_string_lossy().to_string(),
+            relative_path,
+            name,
+            is_dir,
+            size: held
+                .as_ref()
+                .filter(|held| held.is_file())
+                .map_or(0, |held| held.len()),
+            permissions: held.as_ref().and_then(mode_of),
+            modified: held.and_then(|held| held.modified().ok()),
+        }
+    }
+
+    fn listed(src_path: String, relative_path: String, entry: RemoteFileEntry) -> Self {
+        let since_epoch = Duration::from_secs(entry.modified);
+        Self {
+            src_path,
+            relative_path,
+            name: entry.name,
+            is_dir: entry.is_dir,
+            size: if entry.is_dir { 0 } else { entry.size },
+            permissions: entry.permissions,
+            modified: SystemTime::UNIX_EPOCH
+                .checked_add(since_epoch)
+                .filter(|_| !since_epoch.is_zero()),
+        }
+    }
 }
 
 pub fn retarget_top_level(
@@ -185,10 +231,8 @@ async fn on_this_disk(path: &str) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
         }
     }
 
-    std::fs::File::open(path).ok().map(|file| {
-        let boxed: Box<dyn fm_core::rpc::ReadStream> = Box::new(FromDisk(file));
-        boxed
-    })
+    let file = ic_platform::fs_local::open_file(Path::new(path)).ok()?;
+    Some(Box::new(FromDisk(file)))
 }
 
 pub const COPY_BUFFER_MAX: usize = 256 * 1024;
@@ -203,6 +247,7 @@ pub fn buffer_for(size: u64) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Poured {
     NoStreams,
+    Unread(AppError),
     Cancelled { opened: bool },
     Done(u64),
     Failed(AppError),
@@ -231,36 +276,53 @@ pub async fn pour(
     report: Option<&dyn Fn(u64)>,
     cancellation_flag: &Arc<AtomicBool>,
 ) -> Poured {
-    let source = match from.on_disk(src_path.to_string()).await {
+    let held_here = match from.on_disk(src_path.to_string()).await {
         Some(real) => on_this_disk(&real).await,
+        None => None,
+    };
+    let source = match held_here {
+        Some(source) => Ok(Some(source)),
         None => from.open_read(src_path.to_string(), Some(size)).await,
     };
-    let Some(mut source) = source else {
-        return Poured::NoStreams;
+    let mut source = match source {
+        Ok(Some(source)) => source,
+        Ok(None) => return Poured::NoStreams,
+        Err(why) => return Poured::Unread(why),
     };
+    let mut carrying = vec![0u8; buffer_for(size)];
+    let mut got = 0;
+    // A phone answers nothing else while a file is read off it, so there the destination opens first.
+    let destination_first = on_one_server(from, into);
+    if !destination_first {
+        got = match source.fill(&mut carrying).await {
+            Ok(got) => got,
+            Err(AppError::Cancelled) => return Poured::Cancelled { opened: false },
+            Err(why) => return Poured::Unread(why),
+        };
+    }
     if cancellation_flag.load(Ordering::Relaxed) {
         return Poured::Cancelled { opened: false };
     }
-    let Some(mut sink) = into
+    let mut sink = match into
         .open_write(dest_path.to_string(), permissions, Some(size))
         .await
-    else {
-        return Poured::NoStreams;
+    {
+        Ok(Some(sink)) => sink,
+        Ok(None) => return Poured::NoStreams,
+        Err(why) => return Poured::after_opening(why),
     };
+    if destination_first {
+        got = match source.fill(&mut carrying).await {
+            Ok(got) => got,
+            Err(why) => return Poured::after_opening(why),
+        };
+    }
 
-    let mut carrying = vec![0u8; buffer_for(size)];
     let mut moved = 0u64;
     let mut throttle = ThrottleTimer::new();
-    loop {
+    while got > 0 {
         if cancellation_flag.load(Ordering::Relaxed) {
             return Poured::Cancelled { opened: true };
-        }
-        let got = match source.fill(&mut carrying).await {
-            Ok(got) => got,
-            Err(e) => return Poured::after_opening(e),
-        };
-        if got == 0 {
-            break;
         }
         if let Err(e) = sink.put(&carrying[..got]).await {
             return Poured::after_opening(e);
@@ -269,6 +331,10 @@ pub async fn pour(
         if let (Some(report), true) = (report, throttle.ready()) {
             report(moved);
         }
+        got = match source.fill(&mut carrying).await {
+            Ok(got) => got,
+            Err(e) => return Poured::after_opening(e),
+        };
     }
     if let Err(e) = sink.finish().await {
         return Poured::after_opening(e);
@@ -277,6 +343,53 @@ pub async fn pour(
         report(moved);
     }
     Poured::Done(moved)
+}
+
+type Unfinished = (bool, AppError);
+
+async fn carry_whole(
+    from: &Rc<dyn FileSystemRpc>,
+    item: &TransferItem,
+    into: &Rc<dyn FileSystemRpc>,
+    dest_path: &str,
+    permissions: Option<u32>,
+    is_move: bool,
+    report: Rc<dyn Fn(u64)>,
+    cancellation_flag: &Arc<AtomicBool>,
+) -> Result<u64, Unfinished> {
+    let reading = throttled(&report, |fetched| fetched / 2);
+    let content = read_file_async(from.clone(), item.src_path.clone(), reading)
+        .await
+        .map_err(|why| (false, why))?;
+    let arrived = content.len() as u64;
+    if is_move && arrived < item.size {
+        return Err((false, cut_short(arrived, item.size)));
+    }
+    if cancellation_flag.load(Ordering::Relaxed) {
+        return Err((false, AppError::Cancelled));
+    }
+    let writing = throttled(&report, move |stored| arrived / 2 + stored / 2);
+    write_file_async(
+        into.clone(),
+        dest_path.to_string(),
+        content,
+        permissions,
+        writing,
+    )
+    .await
+    .map_err(|why| (true, why))?;
+    report(item.size);
+    Ok(item.size)
+}
+
+fn throttled(report: &Rc<dyn Fn(u64)>, share: impl Fn(u64) -> u64 + 'static) -> Rc<dyn Fn(u64)> {
+    let report = report.clone();
+    let throttle = std::cell::RefCell::new(ThrottleTimer::new());
+    Rc::new(move |bytes| {
+        if throttle.borrow_mut().ready() {
+            report(share(bytes));
+        }
+    })
 }
 
 pub async fn write_file_async(
@@ -320,7 +433,7 @@ pub async fn create_dir_async(
 
 pub async fn scan_items(
     provider: std::rc::Rc<dyn FileSystemRpc>,
-    selected_items: Vec<(String, bool, u64, Option<u32>)>,
+    chosen: Vec<RemoteFileEntry>,
     src_parent: String,
     on_update: impl Fn(usize, usize, u64) + 'static,
     cancellation_flag: Arc<AtomicBool>,
@@ -329,8 +442,6 @@ pub async fn scan_items(
         provider.is_local() && !fm_core::plugin_fs::path_crosses_plugin_fs(&src_parent);
 
     if provider_is_local {
-        let src_parent_c = src_parent.clone();
-        let selected_items_c = selected_items.clone();
         let cancellation_flag_c = cancellation_flag.clone();
 
         #[derive(Debug)]
@@ -354,79 +465,37 @@ pub async fn scan_items(
                 total_files: usize,
                 total_dirs: usize,
                 total_bytes: u64,
-                last_update: std::time::Instant,
+                throttle: ThrottleTimer,
             }
 
             impl LocalScanner {
-                fn maybe_send_progress(&mut self) {
-                    let now = std::time::Instant::now();
-                    if now.duration_since(self.last_update)
-                        >= std::time::Duration::from_millis(PROGRESS_THROTTLE_MS)
-                    {
+                fn scan(
+                    &mut self,
+                    src_path: PathBuf,
+                    relative_path: String,
+                    name: String,
+                ) -> Result<(), std::io::Error> {
+                    if self.cancellation_flag.load(Ordering::Relaxed) {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    let item = TransferItem::on_disk(&src_path, relative_path.clone(), name);
+                    let is_dir = item.is_dir;
+                    self.total_dirs += usize::from(is_dir);
+                    self.total_files += usize::from(!is_dir);
+                    self.total_bytes += item.size;
+                    self.items.push(item);
+                    if self.throttle.ready() {
                         let _ = self.tx.blocking_send(ScanMessage::Progress {
                             files: self.total_files,
                             dirs: self.total_dirs,
                             bytes: self.total_bytes,
                         });
-                        self.last_update = now;
                     }
-                }
-
-                fn scan(
-                    &mut self,
-                    src_path: std::path::PathBuf,
-                    relative_path: std::path::PathBuf,
-                    name: String,
-                ) -> Result<(), std::io::Error> {
-                    if self.cancellation_flag.load(Ordering::Relaxed) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "Cancelled",
-                        ));
-                    }
-                    let permissions = std::fs::metadata(&src_path).ok().as_ref().and_then(mode_of);
-
-                    self.items.push(TransferItem {
-                        src_path: src_path.to_string_lossy().to_string(),
-                        relative_path: relative_path.to_string_lossy().to_string(),
-                        name,
-                        is_dir: true,
-                        size: 0,
-                        permissions,
-                    });
-                    self.total_dirs += 1;
-                    self.maybe_send_progress();
-
-                    for entry in std::fs::read_dir(&src_path)? {
-                        if self.cancellation_flag.load(Ordering::Relaxed) {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::Interrupted,
-                                "Cancelled",
-                            ));
-                        }
-                        let entry = entry?;
-                        let file_name = entry.file_name().to_string_lossy().to_string();
-                        let file_type = entry.file_type()?;
-                        if file_type.is_dir() {
-                            self.scan(entry.path(), relative_path.join(&file_name), file_name)?;
-                        } else {
-                            let metadata = entry.metadata()?;
-                            let permissions = mode_of(&metadata);
-
-                            self.items.push(TransferItem {
-                                src_path: entry.path().to_string_lossy().to_string(),
-                                relative_path: relative_path
-                                    .join(&file_name)
-                                    .to_string_lossy()
-                                    .to_string(),
-                                name: file_name,
-                                is_dir: false,
-                                size: metadata.len(),
-                                permissions,
-                            });
-                            self.total_files += 1;
-                            self.total_bytes += metadata.len();
-                            self.maybe_send_progress();
+                    if is_dir {
+                        for entry in std::fs::read_dir(&src_path)? {
+                            let entry = entry?;
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            self.scan(entry.path(), join_path(&relative_path, &name), name)?;
                         }
                     }
                     Ok(())
@@ -440,46 +509,21 @@ pub async fn scan_items(
                 total_files: 0,
                 total_dirs: 0,
                 total_bytes: 0,
-                last_update: std::time::Instant::now(),
+                throttle: ThrottleTimer::new(),
             };
 
-            let mut err = None;
-            for (name, is_dir, size, permissions) in selected_items_c {
-                let src_path = std::path::PathBuf::from(&src_parent_c).join(&name);
-                let relative_path = std::path::PathBuf::from(&name);
-                if is_dir {
-                    if let Err(e) = scanner.scan(src_path, relative_path, name) {
-                        err = Some(e);
-                        break;
-                    }
-                } else {
-                    scanner.items.push(TransferItem {
-                        src_path: src_path.to_string_lossy().to_string(),
-                        relative_path: relative_path.to_string_lossy().to_string(),
-                        name,
-                        is_dir: false,
-                        size,
-                        permissions,
-                    });
-                    scanner.total_files += 1;
-                    scanner.total_bytes += size;
-                    scanner.maybe_send_progress();
-                }
-            }
-
+            let parent = Path::new(&src_parent);
+            let scanned = chosen.into_iter().try_for_each(|entry| {
+                scanner.scan(parent.join(&entry.name), entry.name.clone(), entry.name)
+            });
             if scanner.cancellation_flag.load(Ordering::Relaxed) {
                 return;
             }
-            match err {
-                Some(why) => {
-                    let _ = scanner
-                        .tx
-                        .blocking_send(ScanMessage::Failed(why.to_string()));
-                }
-                None => {
-                    let _ = scanner.tx.blocking_send(ScanMessage::Done(scanner.items));
-                }
-            }
+            let outcome = match scanned {
+                Ok(()) => ScanMessage::Done(scanner.items),
+                Err(why) => ScanMessage::Failed(why.to_string()),
+            };
+            let _ = scanner.tx.blocking_send(outcome);
         });
 
         let mut items = Vec::new();
@@ -509,27 +553,23 @@ pub async fn scan_items(
         let mut throttle = ThrottleTimer::new();
 
         let mut queue = Vec::new();
-        for (name, is_dir, size, permissions) in selected_items {
-            let src_path = join_path(&src_parent, &name);
-            let relative_path = name.clone();
-            if is_dir {
-                queue.push((src_path, relative_path, name, permissions));
+        for entry in chosen {
+            let item = TransferItem::listed(
+                join_path(&src_parent, &entry.name),
+                entry.name.clone(),
+                entry,
+            );
+            if item.is_dir {
+                queue.push(item);
             } else {
                 total_files += 1;
-                total_bytes += size;
-                items.push(TransferItem {
-                    src_path,
-                    relative_path,
-                    name,
-                    is_dir: false,
-                    size,
-                    permissions,
-                });
+                total_bytes += item.size;
+                items.push(item);
             }
         }
         on_update(total_files, total_dirs, total_bytes);
 
-        while let Some((src_dir, rel_dir, name, permissions)) = queue.pop() {
+        while let Some(folder) = queue.pop() {
             if cancellation_flag.load(Ordering::Relaxed) {
                 return Err(AppError::Cancelled);
             }
@@ -539,37 +579,26 @@ pub async fn scan_items(
                 on_update(total_files, total_dirs, total_bytes);
             }
 
-            items.push(TransferItem {
-                src_path: src_dir.clone(),
-                relative_path: rel_dir.clone(),
-                name,
-                is_dir: true,
-                size: 0,
-                permissions,
-            });
+            let (src_dir, rel_dir) = (folder.src_path.clone(), folder.relative_path.clone());
+            items.push(folder);
 
-            let entries = list_dir_async(provider.clone(), src_dir.clone()).await?;
-            for entry in entries {
-                let sub_src = join_path(&src_dir, &entry.name);
-                let sub_rel = format!("{}/{}", rel_dir, entry.name);
-                if entry.is_dir {
-                    queue.push((sub_src, sub_rel, entry.name.clone(), entry.permissions));
+            for entry in list_dir_async(provider.clone(), src_dir.clone()).await? {
+                let item = TransferItem::listed(
+                    join_path(&src_dir, &entry.name),
+                    format!("{}/{}", rel_dir, entry.name),
+                    entry,
+                );
+                if item.is_dir {
+                    queue.push(item);
                 } else {
                     total_files += 1;
-                    total_bytes += entry.size;
+                    total_bytes += item.size;
 
                     if throttle.ready() {
                         on_update(total_files, total_dirs, total_bytes);
                     }
 
-                    items.push(TransferItem {
-                        src_path: sub_src,
-                        relative_path: sub_rel,
-                        name: entry.name,
-                        is_dir: false,
-                        size: entry.size,
-                        permissions: entry.permissions,
-                    });
+                    items.push(item);
                 }
             }
         }
@@ -880,6 +909,16 @@ fn identity(path: &std::path::Path) -> Option<(u64, u64)> {
         .map(|meta| (meta.dev(), meta.ino()))
 }
 
+#[cfg(unix)]
+fn one_link(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let entry = |link: &Path| {
+        let own = std::fs::symlink_metadata(link).ok()?;
+        Some((own.dev(), own.ino()))
+    };
+    entry(one).is_some_and(|one| entry(other) == Some(one))
+}
+
 #[cfg(windows)]
 fn identity(path: &std::path::Path) -> Option<same_file::Handle> {
     same_file::Handle::from_path(path).ok()
@@ -897,6 +936,10 @@ fn same_file_on_disk(src_path: &str, dest_path: &str) -> bool {
     );
     if src == dest {
         return true;
+    }
+    #[cfg(unix)]
+    if src.is_symlink() && dest.is_symlink() {
+        return one_link(src, dest);
     }
     match (identity(src), identity(dest)) {
         (Some(src), Some(dest)) => src == dest,
@@ -964,6 +1007,11 @@ fn one_filesystem(src: &Rc<dyn FileSystemRpc>, dest: &Rc<dyn FileSystemRpc>) -> 
         || (src.connection_id().is_some() && src.connection_id() == dest.connection_id())
 }
 
+fn on_one_server(src: &Rc<dyn FileSystemRpc>, dest: &Rc<dyn FileSystemRpc>) -> bool {
+    let (src_id, dest_id) = (src.fs_id(), dest.fs_id());
+    dest.runs_off_thread() && src_id.split('/').next() == dest_id.split('/').next()
+}
+
 fn mount_point_in(src: &Rc<dyn FileSystemRpc>, dest: &Rc<dyn FileSystemRpc>) -> Option<String> {
     let holding = src.fs_id();
     if holding.is_empty() {
@@ -1025,7 +1073,10 @@ pub async fn into_itself(
             on_disk_path(src_provider, &item.src_path).await,
             &dest_on_disk,
         ) {
-            (Some(held), Some(dest)) => inside_on_disk(&held, dest),
+            (Some(held), Some(dest)) => {
+                let link_to_folder = !item.is_dir && Path::new(&held).is_dir();
+                !link_to_folder && inside_on_disk(&held, dest)
+            }
             _ => one_filesystem && within(&item.src_path, dest_parent),
         };
         let in_a_mount_of_it = mount_point
@@ -1149,6 +1200,7 @@ async fn remove_if_changed(
 struct DestFolders {
     made: std::collections::HashSet<String>,
     listed: std::collections::HashMap<String, Option<Listing>>,
+    unsettled: Vec<NewFolder>,
 }
 
 impl DestFolders {
@@ -1188,6 +1240,7 @@ impl DestFolders {
         parent: &str,
         name: &str,
         permissions: Option<u32>,
+        modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let path = join_path(parent, name);
         let seen = if self.made.contains(parent) {
@@ -1203,11 +1256,14 @@ impl DestFolders {
                 return Ok(());
             }
         }
+        let while_filled = NewFolder::mode_while_filled(permissions);
         let created = dest
-            .create_directory(parent.to_string(), name.to_string(), permissions)
+            .create_directory(parent.to_string(), name.to_string(), while_filled)
             .await;
         if created.is_ok() {
-            self.made.insert(path);
+            self.made.insert(path.clone());
+            self.unsettled
+                .push(NewFolder::new(path, permissions, modified));
             return created;
         }
         let entries = dest.list_dir(parent.to_string()).await.unwrap_or_default();
@@ -1221,6 +1277,82 @@ impl DestFolders {
     }
 }
 
+async fn settle(folders: Vec<NewFolder>, dest: &Rc<dyn FileSystemRpc>) -> Result<(), AppError> {
+    if dest.is_local() {
+        return tokio::task::spawn_blocking(move || on_this_disk::settle(&folders))
+            .await
+            .map_err(|e| AppError::Other(format!("folder task: {e}")));
+    }
+    for folder in folders.into_iter().rev() {
+        if let Some(mode) = folder.mode_once_filled() {
+            dest.set_permissions(folder.path, mode).await.ok();
+        }
+    }
+    Ok(())
+}
+
+async fn folders_with_newcomers(
+    src: &Rc<dyn FileSystemRpc>,
+    items: &[TransferItem],
+    cancellation_flag: &Arc<AtomicBool>,
+) -> Result<std::collections::HashSet<String>, AppError> {
+    let known: std::collections::HashSet<&str> =
+        items.iter().map(|item| item.src_path.as_str()).collect();
+    let mut kept = std::collections::HashSet::new();
+    for item in items.iter().filter(|item| item.is_dir) {
+        if cancellation_flag.load(Ordering::Relaxed) {
+            return Err(AppError::Cancelled);
+        }
+        let all_known = match src.list_dir(item.src_path.clone()).await {
+            Ok(entries) => entries
+                .iter()
+                .all(|entry| known.contains(join_path(&item.src_path, &entry.name).as_str())),
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(_) => false,
+        };
+        if !all_known {
+            kept.extend(and_above(&item.relative_path).map(str::to_string));
+        }
+    }
+    Ok(kept)
+}
+
+async fn remove_emptied_folders(folders: Vec<String>) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        for folder in folders {
+            match std::fs::remove_dir(&folder) {
+                Err(e) if e.kind() != std::io::ErrorKind::DirectoryNotEmpty => {
+                    return Err(AppError::Other(format!("{folder}: {e}")))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("remove task: {e}")))?
+}
+
+async fn refuse_impossible(
+    src: &Rc<dyn FileSystemRpc>,
+    dest: &Rc<dyn FileSystemRpc>,
+    items: &[TransferItem],
+    dest_parent: &str,
+) -> Result<(), AppError> {
+    if let Some((folder, into)) = into_itself(src, dest, items, dest_parent).await {
+        return Err(AppError::Other(format!(
+            "{into} is inside {folder}: nothing can go into itself"
+        )));
+    }
+    if mounted_twice(src, dest) {
+        return Err(AppError::Other(format!(
+            "{dest_parent} is in a file the other side has open separately: \
+             moving or copying between two openings of one file would lose files"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn execute_transfer(
     src_provider: std::rc::Rc<dyn FileSystemRpc>,
     dest_provider: std::rc::Rc<dyn FileSystemRpc>,
@@ -1232,19 +1364,7 @@ pub async fn execute_transfer(
     error_tx: tokio::sync::mpsc::UnboundedSender<ErrorRequest>,
     cancellation_flag: Arc<AtomicBool>,
 ) -> Result<(), AppError> {
-    if let Some((folder, dest)) =
-        into_itself(&src_provider, &dest_provider, &items, &dest_parent).await
-    {
-        return Err(AppError::Other(format!(
-            "{dest} is inside {folder}: nothing can go into itself"
-        )));
-    }
-    if mounted_twice(&src_provider, &dest_provider) {
-        return Err(AppError::Other(format!(
-            "{dest_parent} is in a file the other side has open separately: \
-             moving or copying between two openings of one file would lose files"
-        )));
-    }
+    refuse_impossible(&src_provider, &dest_provider, &items, &dest_parent).await?;
     let src_is_local = src_provider.is_local() && !items.is_empty();
     let dest_is_local = dest_provider.is_local();
     let same_filesystem = !src_is_local
@@ -1253,157 +1373,15 @@ pub async fn execute_transfer(
         && src_provider.connection_id() == dest_provider.connection_id();
 
     if src_is_local && dest_is_local {
-        let items_c = items.clone();
-        let cancellation_flag_c = cancellation_flag.clone();
-        let progress_tx_c = progress_tx.clone();
-        let dest_parent_c = dest_parent.clone();
-        let error_tx_c = error_tx.clone();
-
-        let join_handle = tokio::task::spawn_blocking(move || {
-            let mut local_overall_copied_bytes = 0u64;
-            let mut throttle = ThrottleTimer::new();
-            let mut skipped_local: Vec<String> = Vec::new();
-            let mut buffer = vec![0u8; COPY_BUFFER_MAX];
-
-            let mut copy_one_file = |item: &TransferItem,
-                                     dest_path: &str,
-                                     base: u64,
-                                     buffer: &mut [u8]|
-             -> std::io::Result<u64> {
-                let mut src_file = std::fs::File::open(&item.src_path)?;
-                if cancellation_flag_c.load(Ordering::Relaxed) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Cancelled",
-                    ));
-                }
-                if let Some(parent) = std::path::Path::new(dest_path).parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let mut dest_file = std::fs::File::create(dest_path)?;
-                let mut file_copied = 0u64;
-                loop {
-                    if cancellation_flag_c.load(Ordering::Relaxed) {
-                        drop(dest_file);
-                        let _ = std::fs::remove_file(dest_path);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "Cancelled",
-                        ));
-                    }
-                    let bytes_read = src_file.read(buffer)?;
-                    if bytes_read == 0 {
-                        break;
-                    }
-                    dest_file.write_all(&buffer[..bytes_read])?;
-                    file_copied += bytes_read as u64;
-                    if throttle.ready() {
-                        let _ = progress_tx_c.send(CopyMessage::Progress {
-                            file_bytes: file_copied,
-                            total_bytes_copied: base + file_copied,
-                        });
-                    }
-                }
-                drop(dest_file);
-                Ok(file_copied)
-            };
-
-            for item in items_c.iter() {
-                let dest_path = join_path(&dest_parent_c, &item.relative_path);
-                loop {
-                    if cancellation_flag_c.load(Ordering::Relaxed) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "Cancelled",
-                        ));
-                    }
-                    if same_file_on_disk(&item.src_path, &dest_path) {
-                        skipped_local.push(item.relative_path.clone());
-                        if !item.is_dir {
-                            let _ = progress_tx_c.send(CopyMessage::FileSkipped);
-                        }
-                        break;
-                    }
-
-                    let attempt: std::io::Result<()> = if item.is_dir {
-                        let path = std::path::Path::new(&dest_path);
-                        std::fs::create_dir_all(path).map(|()| {
-                            #[cfg(unix)]
-                            if let Some(mode) = item.permissions {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    path,
-                                    std::fs::Permissions::from_mode(mode),
-                                );
-                            }
-                        })
-                    } else {
-                        let _ = progress_tx_c.send(CopyMessage::FileStart {
-                            name: item.name.clone(),
-                            size: item.size,
-                        });
-                        copy_one_file(item, &dest_path, local_overall_copied_bytes, &mut buffer)
-                            .and_then(|copied| {
-                                if is_move && copied < item.size {
-                                    return Err(std::io::Error::other(cut_short(
-                                        copied, item.size,
-                                    )));
-                                }
-                                Ok(copied)
-                            })
-                            .map(|copied| {
-                                #[cfg(unix)]
-                                if let Some(mode) = item.permissions {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    let _ = std::fs::set_permissions(
-                                        &dest_path,
-                                        std::fs::Permissions::from_mode(mode),
-                                    );
-                                }
-                                let _ = progress_tx_c.send(CopyMessage::Progress {
-                                    file_bytes: copied,
-                                    total_bytes_copied: local_overall_copied_bytes + copied,
-                                });
-                                local_overall_copied_bytes += copied;
-                                let _ = progress_tx_c.send(CopyMessage::FileDone);
-                            })
-                    };
-
-                    match attempt {
-                        Ok(()) => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e),
-                        Err(e) => match request_error_decision_blocking(
-                            &error_tx_c,
-                            &item.name,
-                            e.to_string(),
-                        ) {
-                            ErrorAction::Retry => continue,
-                            ErrorAction::Skip => {
-                                skipped_local.push(item.relative_path.clone());
-                                if !item.is_dir {
-                                    let _ = progress_tx_c.send(CopyMessage::FileSkipped);
-                                }
-                                break;
-                            }
-                            ErrorAction::Abort => {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::Interrupted,
-                                    "Cancelled",
-                                ));
-                            }
-                        },
-                    }
-                }
-            }
-            Ok::<Vec<String>, std::io::Error>(skipped_local)
-        });
-
-        skipped.extend(
-            join_handle
-                .await
-                .map_err(|e| AppError::Other(format!("Blocking task panicked: {}", e)))?
-                .map_err(AppError::from)?,
-        );
+        let (items, dest_parent) = (items.clone(), dest_parent.clone());
+        let (progress, errors) = (progress_tx.clone(), error_tx.clone());
+        let stop = cancellation_flag.clone();
+        let carried = tokio::task::spawn_blocking(move || {
+            on_this_disk::carry(&items, &dest_parent, is_move, progress, errors, stop)
+        })
+        .await
+        .map_err(|e| AppError::Other(format!("Blocking task panicked: {}", e)))??;
+        skipped.extend(carried);
     } else {
         let mut overall_copied_bytes = 0u64;
         let one_filesystem = one_filesystem(&src_provider, &dest_provider);
@@ -1478,7 +1456,13 @@ pub async fn execute_transfer(
                 let mut written = false;
                 let attempt: Result<(), AppError> = if item.is_dir {
                     folders
-                        .make(&dest_provider, &dest_folder, &item.name, permissions)
+                        .make(
+                            &dest_provider,
+                            &dest_folder,
+                            &item.name,
+                            permissions,
+                            item.modified,
+                        )
                         .await
                 } else {
                     let _ = progress_tx.send(CopyMessage::FileStart {
@@ -1500,192 +1484,89 @@ pub async fn execute_transfer(
                         break;
                     }
 
-                    let poured = {
-                        let progress_tx_c = progress_tx.clone();
-                        let base = overall_copied_bytes;
-                        let report = move |moved: u64| {
-                            let _ = progress_tx_c.send(CopyMessage::Progress {
+                    let report: Rc<dyn Fn(u64)> = {
+                        let (progress_tx, base) = (progress_tx.clone(), overall_copied_bytes);
+                        Rc::new(move |moved| {
+                            let _ = progress_tx.send(CopyMessage::Progress {
                                 file_bytes: moved,
                                 total_bytes_copied: base + moved,
                             });
-                        };
-                        pour(
-                            &src_provider,
-                            &item.src_path,
-                            &dest_provider,
-                            &dest_path,
-                            item.size,
-                            permissions,
-                            Some(&report),
-                            &cancellation_flag,
-                        )
-                        .await
+                        })
                     };
-                    let poured = match poured {
-                        Poured::Done(moved) if is_move && moved < item.size => {
-                            Poured::Failed(cut_short(moved, item.size))
-                        }
-                        poured => poured,
-                    };
-                    match poured {
-                        Poured::NoStreams => {}
-                        Poured::Done(moved) => {
-                            overall_copied_bytes += moved;
-                            let _ = progress_tx.send(CopyMessage::FileDone);
-                            break;
-                        }
-                        Poured::Cancelled { opened } => {
-                            if opened {
-                                remove_if_changed(
-                                    &dest_provider,
-                                    &dest_folder,
-                                    name,
-                                    &dest_path,
-                                    &before,
-                                )
-                                .await;
-                            }
-                            return Err(AppError::Cancelled);
-                        }
-                        Poured::Failed(e) => {
-                            match request_error_decision_async(&error_tx, &item.name, e.to_string())
-                                .await
-                            {
-                                ErrorAction::Retry => continue,
-                                ErrorAction::Skip => {
-                                    skipped.push(item.relative_path.clone());
-                                    remove_if_changed(
-                                        &dest_provider,
-                                        &dest_folder,
-                                        name,
-                                        &dest_path,
-                                        &before,
-                                    )
-                                    .await;
-                                    let _ = progress_tx.send(CopyMessage::FileSkipped);
-                                    break;
-                                }
-                                ErrorAction::Abort => {
-                                    remove_if_changed(
-                                        &dest_provider,
-                                        &dest_folder,
-                                        name,
-                                        &dest_path,
-                                        &before,
-                                    )
-                                    .await;
-                                    return Err(AppError::Cancelled);
-                                }
-                            }
-                        }
-                    }
-
-                    let progress_tx_c = progress_tx.clone();
-                    let overall_copied_bytes_c = overall_copied_bytes;
-                    let read_throttle = Rc::new(std::cell::RefCell::new(ThrottleTimer::new()));
-                    let read_throttle_c = read_throttle.clone();
-                    let read_res = read_file_async(
-                        src_provider.clone(),
-                        item.src_path.clone(),
-                        Rc::new(move |bytes_read| {
-                            if read_throttle_c.borrow_mut().ready() {
-                                let fetched = bytes_read / 2;
-                                let _ = progress_tx_c.send(CopyMessage::Progress {
-                                    file_bytes: fetched,
-                                    total_bytes_copied: overall_copied_bytes_c + fetched,
-                                });
-                            }
-                        }),
+                    let poured = pour(
+                        &src_provider,
+                        &item.src_path,
+                        &dest_provider,
+                        &dest_path,
+                        item.size,
+                        permissions,
+                        Some(report.as_ref()),
+                        &cancellation_flag,
                     )
                     .await;
-
-                    match read_res {
-                        Err(e) => Err(e),
-                        Ok(content) if is_move && (content.len() as u64) < item.size => {
-                            Err(cut_short(content.len() as u64, item.size))
-                        }
-                        Ok(content) => {
-                            if cancellation_flag.load(Ordering::Relaxed) {
-                                return Err(AppError::Cancelled);
-                            }
-                            written = true;
-                            let progress_tx_c2 = progress_tx.clone();
-                            let overall_copied_bytes_c2 = overall_copied_bytes;
-                            let half = content.len() as u64 / 2;
-                            let write_throttle =
-                                Rc::new(std::cell::RefCell::new(ThrottleTimer::new()));
-                            let write_throttle_c = write_throttle.clone();
-                            write_file_async(
-                                dest_provider.clone(),
-                                dest_path.clone(),
-                                content,
+                    let carried = match poured {
+                        Poured::NoStreams => {
+                            carry_whole(
+                                &src_provider,
+                                item,
+                                &dest_provider,
+                                &dest_path,
                                 permissions,
-                                Rc::new(move |bytes_written| {
-                                    if write_throttle_c.borrow_mut().ready() {
-                                        let stored = half + bytes_written / 2;
-                                        let _ = progress_tx_c2.send(CopyMessage::Progress {
-                                            file_bytes: stored,
-                                            total_bytes_copied: overall_copied_bytes_c2 + stored,
-                                        });
-                                    }
-                                }),
+                                is_move,
+                                report,
+                                &cancellation_flag,
                             )
                             .await
-                            .map(|()| {
-                                let _ = progress_tx.send(CopyMessage::Progress {
-                                    file_bytes: item.size,
-                                    total_bytes_copied: overall_copied_bytes + item.size,
-                                });
-                                overall_copied_bytes += item.size;
-                                let _ = progress_tx.send(CopyMessage::FileDone);
-                            })
+                        }
+                        Poured::Done(moved) if is_move && moved < item.size => {
+                            Err((true, cut_short(moved, item.size)))
+                        }
+                        Poured::Done(moved) => Ok(moved),
+                        Poured::Failed(why) => Err((true, why)),
+                        Poured::Unread(why) => Err((false, why)),
+                        Poured::Cancelled { opened } => Err((opened, AppError::Cancelled)),
+                    };
+                    match carried {
+                        Ok(moved) => {
+                            if dest_is_local {
+                                on_this_disk::set_modified(Path::new(&dest_path), item.modified);
+                            }
+                            overall_copied_bytes += moved;
+                            let _ = progress_tx.send(CopyMessage::FileDone);
+                            Ok(())
+                        }
+                        Err((opened, why)) => {
+                            written = opened;
+                            Err(why)
                         }
                     }
                 };
 
-                match attempt {
+                let action = match attempt {
                     Ok(()) => break,
-                    Err(AppError::Cancelled) => return Err(AppError::Cancelled),
-                    Err(e) => {
-                        match request_error_decision_async(&error_tx, &item.name, e.to_string())
-                            .await
-                        {
-                            ErrorAction::Retry => continue,
-                            ErrorAction::Skip => {
-                                skipped.push(item.relative_path.clone());
-                                if written && !dest_is_local {
-                                    remove_if_changed(
-                                        &dest_provider,
-                                        &dest_folder,
-                                        name,
-                                        &dest_path,
-                                        &before,
-                                    )
-                                    .await;
-                                }
-                                if !item.is_dir {
-                                    let _ = progress_tx.send(CopyMessage::FileSkipped);
-                                }
-                                break;
-                            }
-                            ErrorAction::Abort => {
-                                if written && !dest_is_local {
-                                    remove_if_changed(
-                                        &dest_provider,
-                                        &dest_folder,
-                                        name,
-                                        &dest_path,
-                                        &before,
-                                    )
-                                    .await;
-                                }
-                                return Err(AppError::Cancelled);
-                            }
-                        }
+                    Err(AppError::Cancelled) => ErrorAction::Abort,
+                    Err(why) => {
+                        request_error_decision_async(&error_tx, &item.name, why.to_string()).await
                     }
+                };
+                if action == ErrorAction::Retry {
+                    continue;
                 }
+                if written {
+                    remove_if_changed(&dest_provider, &dest_folder, name, &dest_path, &before)
+                        .await;
+                }
+                if action == ErrorAction::Abort {
+                    return Err(AppError::Cancelled);
+                }
+                skipped.push(item.relative_path.clone());
+                if !item.is_dir {
+                    let _ = progress_tx.send(CopyMessage::FileSkipped);
+                }
+                break;
             }
         }
+        settle(folders.unsettled, &dest_provider).await?;
     }
 
     if is_move {
@@ -1695,16 +1576,28 @@ pub async fn execute_transfer(
             .iter()
             .flat_map(|path| and_above(path).skip(1))
             .collect();
+        let newcomers = if src_is_local {
+            std::collections::HashSet::new()
+        } else {
+            folders_with_newcomers(&src_provider, &items, &cancellation_flag).await?
+        };
         let mut paths_to_delete = Vec::new();
+        let mut local_folders = Vec::new();
         for item in items.iter().rev() {
             if cancellation_flag.load(Ordering::Relaxed) {
                 return Err(AppError::Cancelled);
             }
             let rel = item.relative_path.as_str();
-            if left_out.contains(rel) || (item.is_dir && holding.contains(rel)) {
+            if left_out.contains(rel)
+                || (item.is_dir && (holding.contains(rel) || newcomers.contains(rel)))
+            {
                 continue;
             }
-            paths_to_delete.push(item.src_path.clone());
+            if src_is_local && item.is_dir {
+                local_folders.push(item.src_path.clone());
+            } else {
+                paths_to_delete.push(item.src_path.clone());
+            }
         }
 
         if !paths_to_delete.is_empty() {
@@ -1713,6 +1606,7 @@ pub async fn execute_transfer(
                 .await
                 .map_err(AppError::from)?;
         }
+        remove_emptied_folders(local_folders).await?;
     }
 
     Ok(())
@@ -1764,6 +1658,7 @@ pub async fn execute_transfer_offthread(
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::io::Write;
 
     fn item(src: &str, rel: &str, name: &str, is_dir: bool) -> TransferItem {
         TransferItem {
@@ -1773,6 +1668,7 @@ mod tests {
             is_dir,
             size: 0,
             permissions: None,
+            modified: None,
         }
     }
 
@@ -1815,6 +1711,7 @@ mod tests {
             is_dir: false,
             size,
             permissions: None,
+            modified: None,
         }
     }
 
@@ -1826,6 +1723,7 @@ mod tests {
             is_dir: true,
             size: 0,
             permissions: None,
+            modified: None,
         }
     }
 
@@ -1973,6 +1871,31 @@ mod tests {
             Ok(())
         }
 
+        async fn list_dir(
+            &self,
+            path: String,
+        ) -> Result<Vec<fm_core::rpc::RemoteFileEntry>, AppError> {
+            let below = format!("{}/", path.trim_end_matches('/'));
+            let mut found: Vec<fm_core::rpc::RemoteFileEntry> = Vec::new();
+            for held in self.files.borrow().keys() {
+                let Some(rest) = held.strip_prefix(&below) else {
+                    continue;
+                };
+                let (name, is_dir) = match rest.split_once('/') {
+                    Some((folder, _)) => (folder, true),
+                    None => (rest, false),
+                };
+                if !found.iter().any(|entry| entry.name == name) {
+                    found.push(fm_core::rpc::RemoteFileEntry {
+                        name: name.to_string(),
+                        is_dir,
+                        ..Default::default()
+                    });
+                }
+            }
+            Ok(found)
+        }
+
         async fn delete_entries(&self, paths: Vec<String>) -> Result<(), AppError> {
             if self.delete_fails.get() {
                 return Err(AppError::Other("told to fail deleting".to_string()));
@@ -2025,6 +1948,7 @@ mod tests {
             is_dir: false,
             size,
             permissions: None,
+            modified: None,
         }
     }
 
@@ -2209,11 +2133,8 @@ mod tests {
             path: String,
             _permissions: Option<u32>,
             _size: Option<u64>,
-        ) -> Option<Box<dyn fm_core::rpc::WriteStream>> {
-            std::fs::File::create(path).ok().map(|f| {
-                let boxed: Box<dyn fm_core::rpc::WriteStream> = Box::new(LandedFile(f));
-                boxed
-            })
+        ) -> Result<Option<Box<dyn fm_core::rpc::WriteStream>>, AppError> {
+            Ok(Some(Box::new(LandedFile(std::fs::File::create(path)?))))
         }
     }
 
@@ -2245,6 +2166,7 @@ mod tests {
                     is_dir: false,
                     size: size as u64,
                     permissions: None,
+                    modified: None,
                 }],
                 Vec::new(),
                 landing.to_string_lossy().to_string(),
@@ -2464,7 +2386,7 @@ mod tests {
                 &self,
                 path: String,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::ReadStream>>, AppError> {
                 struct Held(Vec<u8>, usize);
                 #[async_trait::async_trait(?Send)]
                 impl fm_core::rpc::ReadStream for Held {
@@ -2475,10 +2397,10 @@ mod tests {
                         Ok(giving)
                     }
                 }
-                self.0.landed(&path).map(|body| {
+                Ok(self.0.landed(&path).map(|body| {
                     let boxed: Box<dyn fm_core::rpc::ReadStream> = Box::new(Held(body, 0));
                     boxed
-                })
+                }))
             }
         }
 
@@ -2511,7 +2433,7 @@ mod tests {
                 &self,
                 _path: String,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::ReadStream>>, AppError> {
                 struct Stopping(usize);
                 #[async_trait::async_trait(?Send)]
                 impl fm_core::rpc::ReadStream for Stopping {
@@ -2524,7 +2446,7 @@ mod tests {
                         Ok(4)
                     }
                 }
-                Some(Box::new(Stopping(0)))
+                Ok(Some(Box::new(Stopping(0))))
             }
         }
 
@@ -2536,7 +2458,7 @@ mod tests {
                 _path: String,
                 _permissions: Option<u32>,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::WriteStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::WriteStream>>, AppError> {
                 struct Sink;
                 #[async_trait::async_trait(?Send)]
                 impl fm_core::rpc::WriteStream for Sink {
@@ -2547,7 +2469,7 @@ mod tests {
                         Ok(())
                     }
                 }
-                Some(Box::new(Sink))
+                Ok(Some(Box::new(Sink)))
             }
         }
 
@@ -2726,9 +2648,13 @@ mod tests {
     }
 
     fn scanning(at: &Scratch, chosen: &[(&str, bool)]) -> Result<Vec<TransferItem>, AppError> {
-        let picked: Vec<(String, bool, u64, Option<u32>)> = chosen
+        let picked = chosen
             .iter()
-            .map(|(name, is_dir)| ((*name).to_string(), *is_dir, 0, None))
+            .map(|(name, is_dir)| RemoteFileEntry {
+                name: name.to_string(),
+                is_dir: *is_dir,
+                ..Default::default()
+            })
             .collect();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3043,7 +2969,7 @@ mod tests {
                 &self,
                 _path: String,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::ReadStream>>, AppError> {
                 struct Once(bool);
                 #[async_trait::async_trait(?Send)]
                 impl fm_core::rpc::ReadStream for Once {
@@ -3056,7 +2982,7 @@ mod tests {
                         Ok(5)
                     }
                 }
-                Some(Box::new(Once(false)))
+                Ok(Some(Box::new(Once(false))))
             }
         }
 
@@ -3072,7 +2998,7 @@ mod tests {
                 _path: String,
                 _permissions: Option<u32>,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::WriteStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::WriteStream>>, AppError> {
                 self.opened.set(true);
                 struct Sink;
                 #[async_trait::async_trait(?Send)]
@@ -3084,7 +3010,7 @@ mod tests {
                         Err(AppError::Other("the disk filled up".to_string()))
                     }
                 }
-                Some(Box::new(Sink))
+                Ok(Some(Box::new(Sink)))
             }
             async fn list_dir(
                 &self,
@@ -3141,7 +3067,7 @@ mod tests {
                 &self,
                 _path: String,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::ReadStream>>, AppError> {
                 struct Feeding {
                     stop: Arc<AtomicBool>,
                     given: usize,
@@ -3157,10 +3083,10 @@ mod tests {
                         Ok(10)
                     }
                 }
-                Some(Box::new(Feeding {
+                Ok(Some(Box::new(Feeding {
                     stop: self.stop.clone(),
                     given: 0,
-                }))
+                })))
             }
         }
 
@@ -3172,7 +3098,7 @@ mod tests {
                 _path: String,
                 _permissions: Option<u32>,
                 _size: Option<u64>,
-            ) -> Option<Box<dyn fm_core::rpc::WriteStream>> {
+            ) -> Result<Option<Box<dyn fm_core::rpc::WriteStream>>, AppError> {
                 struct Sink;
                 #[async_trait::async_trait(?Send)]
                 impl fm_core::rpc::WriteStream for Sink {
@@ -3183,7 +3109,7 @@ mod tests {
                         Ok(())
                     }
                 }
-                Some(Box::new(Sink))
+                Ok(Some(Box::new(Sink)))
             }
         }
 

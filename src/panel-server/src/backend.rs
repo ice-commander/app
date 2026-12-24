@@ -150,12 +150,10 @@ pub async fn dispatch_core<B: PanelBackend + ?Sized>(backend: &B, cmd: ApiCmd) -
         }
 
         ApiCmd::Delete { side, paths, reply } => {
-            let _ = reply.send(Ok(()));
-            let _ = backend.delete(side, paths).await;
+            let _ = reply.send(backend.delete(side, paths).await);
         }
         ApiCmd::Mkdir { side, name, reply } => {
-            let _ = reply.send(Ok(()));
-            let _ = backend.mkdir(side, name).await;
+            let _ = reply.send(backend.mkdir(side, name).await);
         }
         ApiCmd::Rename {
             side,
@@ -163,8 +161,7 @@ pub async fn dispatch_core<B: PanelBackend + ?Sized>(backend: &B, cmd: ApiCmd) -
             new_name,
             reply,
         } => {
-            let _ = reply.send(Ok(()));
-            let _ = backend.rename(side, old_path, new_name).await;
+            let _ = reply.send(backend.rename(side, old_path, new_name).await);
         }
         ApiCmd::Copy {
             src_side,
@@ -172,8 +169,7 @@ pub async fn dispatch_core<B: PanelBackend + ?Sized>(backend: &B, cmd: ApiCmd) -
             paths,
             reply,
         } => {
-            let _ = reply.send(Ok(()));
-            let _ = backend.copy(src_side, dst_side, paths).await;
+            let _ = reply.send(backend.copy(src_side, dst_side, paths).await);
         }
         ApiCmd::Move {
             src_side,
@@ -181,8 +177,7 @@ pub async fn dispatch_core<B: PanelBackend + ?Sized>(backend: &B, cmd: ApiCmd) -
             paths,
             reply,
         } => {
-            let _ = reply.send(Ok(()));
-            let _ = backend.move_entries(src_side, dst_side, paths).await;
+            let _ = reply.send(backend.move_entries(src_side, dst_side, paths).await);
         }
 
         ApiCmd::GetDrives { reply } => {

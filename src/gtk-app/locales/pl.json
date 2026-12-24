@@ -168,6 +168,7 @@
   "fm.refused_body": "Tych nazw nie można tu zapisać: %{count}. Pominięte elementy zostają na miejscu razem z całą zawartością.",
   "fm.refused_skip": "Pomiń je",
   "fm.refused_title": "Nazwy niedozwolone w tym systemie",
+  "fm.retry": "Ponów",
   "fm.scale_status": "Skala: %{files} plików, %{dirs} folderów (%{size})",
   "fm.scanning_items": "Skanowanie wybranych elementów... (obliczanie rozmiaru)",
   "fm.starting_transfer": "Uruchamianie transferu...",

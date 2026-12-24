@@ -39,6 +39,14 @@ impl PathLevel {
         fm_core::listing::is_remembered(self.fs.as_ref(), &self.relative_path)
     }
 
+    pub fn has_rows_to_draw(&self) -> bool {
+        fm_core::listing::remembered_of(self.fs.as_ref(), &self.relative_path).is_some()
+    }
+
+    pub fn is_the_same_place(&self, other: &PathLevel) -> bool {
+        Rc::ptr_eq(&self.fs, &other.fs) && self.relative_path == other.relative_path
+    }
+
     /// How this folder asked to be shown: the columns it adds, whether they
     /// replace the panel's own, whether it may be written to, whether it wants
     /// the quick filter.

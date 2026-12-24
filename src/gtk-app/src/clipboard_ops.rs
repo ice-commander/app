@@ -1,9 +1,9 @@
 use fm_core::clipboard::{ClipKind, Clipboard};
-use fm_core::rpc::FileSystemRpc;
+use fm_core::rpc::{FileSystemRpc, RemoteFileEntry};
 use std::rc::Rc;
 
 fn plan_names(
-    items: &[fm_core::clipboard::ClipItem],
+    items: &[RemoteFileEntry],
     mut taken: Vec<String>,
 ) -> std::collections::HashMap<String, String> {
     let mut map = std::collections::HashMap::new();
@@ -53,17 +53,7 @@ fn forget_moved(clipboard: &Clipboard, source: &Rc<dyn FileSystemRpc>, moved: &[
 }
 
 pub fn take(clipboard: &Rc<Clipboard>, fm: &Rc<panel_router::PanelRouter>, kind: ClipKind) -> bool {
-    let items: Vec<_> = fm
-        .selected_entries()
-        .into_iter()
-        .filter(|e| e.name() != "..")
-        .map(|e| fm_core::clipboard::ClipItem {
-            name: e.name(),
-            is_dir: e.is_dir(),
-            size: e.size(),
-            permissions: e.permissions(),
-        })
-        .collect();
+    let items = fm.chosen();
     if items.is_empty() {
         return false;
     }
@@ -127,11 +117,7 @@ pub fn paste_into(
     };
 
     let source = crate::file_operations::TransferSource {
-        items: items
-            .iter()
-            .map(|i| (i.name.clone(), i.is_dir, i.size, i.permissions))
-            .collect(),
-        parent: source_path,
+        chosen: vec![(source_path, items)],
         provider: provider.clone(),
         refresh: None,
         dest_names,
@@ -214,12 +200,11 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    fn ci(name: &str, is_dir: bool) -> fm_core::clipboard::ClipItem {
-        fm_core::clipboard::ClipItem {
+    fn ci(name: &str, is_dir: bool) -> fm_core::rpc::RemoteFileEntry {
+        fm_core::rpc::RemoteFileEntry {
             name: name.to_string(),
             is_dir,
-            size: 0,
-            permissions: None,
+            ..Default::default()
         }
     }
 

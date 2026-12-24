@@ -71,7 +71,7 @@ pub fn show_create_dir_dialog(
             .label(format!(
                 "<b>{}</b> <span color='gray'>{}</span>",
                 crate::i18n::tr("fm.create_in"),
-                parent_path
+                gtk::glib::markup_escape_text(&parent_path)
             ))
             .use_markup(true)
             .halign(gtk::Align::Start)
@@ -550,7 +550,6 @@ fn drive_info_widget(name: &str, icon_res: &str, is_fav: bool) -> gtk::Box {
     drive_box.append(
         &gtk::Label::builder()
             .label(name)
-            .use_markup(true)
             .css_classes(vec!["dialog-drive-label"])
             .build(),
     );

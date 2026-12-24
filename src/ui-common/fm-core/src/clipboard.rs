@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use crate::rpc::FileSystemRpc;
+use crate::rpc::{FileSystemRpc, RemoteFileEntry};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClipKind {
@@ -9,19 +9,11 @@ pub enum ClipKind {
     Cut,
 }
 
-#[derive(Clone)]
-pub struct ClipItem {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub permissions: Option<u32>,
-}
-
 pub struct Clip {
     pub kind: ClipKind,
     pub side: String,
     pub source_path: String,
-    pub items: Vec<ClipItem>,
+    pub items: Vec<RemoteFileEntry>,
     pub source: Rc<dyn FileSystemRpc>,
     pub anchor: Weak<dyn FileSystemRpc>,
     pub rebuildable: bool,
@@ -143,11 +135,9 @@ mod tests {
             kind: ClipKind::Copy,
             side: "left".to_string(),
             source_path: "/tmp".to_string(),
-            items: vec![ClipItem {
+            items: vec![RemoteFileEntry {
                 name: "a.txt".to_string(),
-                is_dir: false,
-                size: 1,
-                permissions: None,
+                ..Default::default()
             }],
             source,
             anchor: Rc::downgrade(anchor),
@@ -328,11 +318,9 @@ mod tests {
         let mut second = clip_with(false, fs(), &level);
         second.side = "right".to_string();
         second.kind = ClipKind::Cut;
-        second.items.push(ClipItem {
+        second.items.push(RemoteFileEntry {
             name: "b.txt".to_string(),
-            is_dir: false,
-            size: 2,
-            permissions: None,
+            ..Default::default()
         });
         cb.set(second);
         assert_eq!(cb.count(), 2);

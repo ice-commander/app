@@ -14,6 +14,7 @@ gtk-fm-ui = { workspace = true }
 fm-core = { workspace = true }
 ic-platform = { workspace = true }
 panel-core = { workspace = true }
+transfer-core = { workspace = true }
 relm4 = { workspace = true }
 chrono = "0.4"
 async-trait = "0.1"

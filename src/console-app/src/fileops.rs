@@ -1,6 +1,31 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use fm_core::rpc::FileSystemRpc;
+use transfer_core::unattended::{
+    carry_out_prepared, listed, prepare, LeftOut, Prepared, Request, Standing,
+};
+use transfer_core::ErrorAction;
+
 use crate::app::App;
 use crate::overlay::{ConfirmAction, InputAction, Overlay};
 use crate::util::join_rel;
+
+pub(crate) type Job = std::pin::Pin<Box<dyn std::future::Future<Output = Finished>>>;
+
+pub(crate) struct Checked {
+    src: Rc<dyn FileSystemRpc>,
+    dest: Rc<dyn FileSystemRpc>,
+    request: Request,
+    prepared: Prepared,
+}
+
+pub(crate) enum Finished {
+    Checked(Box<Checked>),
+    Carried(bool, Result<Vec<LeftOut>, common::AppError>),
+}
 
 impl App {
     pub(crate) fn prompt_mkdir(&mut self) {
@@ -50,47 +75,19 @@ impl App {
         if chosen.is_empty() {
             return;
         }
-        if chosen.iter().any(|r| r.is_dir) {
-            self.set_message(
-                "Not supported yet",
-                "Directory copy/move is not implemented in v1 (files only).",
-            );
-            return;
-        }
-        let other = self.active ^ 1;
+        let other = &self.panes[self.active ^ 1].core;
         let src_dir = self.panes[self.active].active_relative();
-        let dst_dir = self.panes[other].active_relative();
-        let items: Vec<(String, String, String)> = chosen
-            .iter()
-            .map(|r| {
-                (
-                    join_rel(&src_dir, &r.name),
-                    join_rel(&dst_dir, &r.name),
-                    r.name.clone(),
-                )
-            })
-            .collect();
-        let dst_abs = self.panes[other].core.path.borrow().absolute_path();
-        let verb = if move_it { "Move" } else { "Copy" };
-        let mut message = match chosen.as_slice() {
+        let paths = chosen.iter().map(|r| join_rel(&src_dir, &r.name)).collect();
+        let dst_abs = other.path.borrow().absolute_path();
+        let verb = verb(move_it);
+        let message = match chosen.as_slice() {
             [one] => format!("{verb} \"{}\" to {dst_abs}?", one.name),
             many => format!("{verb} {} marked items to {dst_abs}?", many.len()),
         };
-        let refused: Vec<&str> = chosen
-            .iter()
-            .map(|r| r.name.as_str())
-            .filter(|name| fm_core::names::one_component(name).is_err())
-            .collect();
-        if !refused.is_empty() && self.panes[other].core.active_provider().is_local() {
-            message.push_str("\nThese names cannot be written here and will be skipped:");
-            for name in refused {
-                message.push_str(&format!("\n  \"{name}\""));
-            }
-        }
         self.overlay = Overlay::Confirm {
             title: verb.into(),
             message,
-            action: ConfirmAction::Transfer { move_it, items },
+            action: ConfirmAction::Transfer { move_it, paths },
         };
     }
 
@@ -139,54 +136,125 @@ impl App {
         }
     }
 
-    pub(crate) async fn do_transfer(
-        &mut self,
-        move_it: bool,
-        items: Vec<(String, String, String)>,
-    ) {
-        let other = self.active ^ 1;
-        let src_core = self.panes[self.active].core.clone();
-        let dst_core = self.panes[other].core.clone();
-        let src_provider = src_core.active_provider();
-        let dst_provider = dst_core.active_provider();
-        let mut moved: Vec<String> = Vec::new();
-        let mut trouble = None;
-        let mut refused = Vec::new();
-        for (src_rel, dst_rel, name) in items {
-            if let (true, Err(why)) = (
-                dst_provider.is_local(),
-                fm_core::names::one_component(&name),
-            ) {
-                refused.push(why.to_string());
-                continue;
-            }
-            if trouble.is_some() {
-                continue;
-            }
-            let data = match src_provider.read_file(src_rel.clone(), None).await {
-                Ok(d) => d,
-                Err(e) => {
-                    trouble = Some(("Read failed", e.to_string()));
-                    continue;
+    pub(crate) fn check_transfer(&mut self, move_it: bool, paths: Vec<String>) {
+        let src = self.panes[self.active].core.active_provider();
+        let dest = self.panes[self.active ^ 1].core.active_provider();
+        let request = Request {
+            paths,
+            dest_parent: self.panes[self.active ^ 1].active_relative(),
+            is_move: move_it,
+            on_error: ErrorAction::Abort,
+            cancellation_flag: Arc::new(AtomicBool::new(false)),
+        };
+        self.start(request, |request, _| {
+            Box::pin(async move {
+                match prepare(&src, &dest, &request).await {
+                    Ok(prepared) => Finished::Checked(Box::new(Checked {
+                        src,
+                        dest,
+                        request,
+                        prepared,
+                    })),
+                    Err(why) => Finished::Carried(move_it, Err(why)),
                 }
-            };
-            if let Err(e) = dst_provider.write_file(dst_rel, data, None, None).await {
-                trouble = Some(("Write failed", e.to_string()));
-                continue;
+            })
+        });
+    }
+
+    pub(crate) fn run_transfer(&mut self, checked: Checked) {
+        let Checked {
+            src,
+            dest,
+            request,
+            prepared,
+        } = checked;
+        self.start(request, |request, standing| {
+            Box::pin(async move {
+                let is_move = request.is_move;
+                let carried = carry_out_prepared(src, dest, prepared, request, |now| {
+                    *standing.borrow_mut() = now.clone();
+                })
+                .await;
+                Finished::Carried(is_move, carried)
+            })
+        });
+    }
+
+    fn start(
+        &mut self,
+        request: Request,
+        work: impl FnOnce(Request, Rc<RefCell<Standing>>) -> Job,
+    ) {
+        if self.job.is_some() {
+            return self.set_message("Busy", "Another copy or move is still running.");
+        }
+        let standing = Rc::new(RefCell::new(Standing::default()));
+        self.overlay = Overlay::Transfer {
+            title: verb(request.is_move).into(),
+            standing: standing.clone(),
+            cancel: request.cancellation_flag.clone(),
+        };
+        self.job = Some(work(request, standing));
+    }
+
+    pub(crate) async fn on_finished(&mut self, finished: Finished) {
+        if matches!(self.overlay, Overlay::Transfer { .. }) {
+            self.overlay = Overlay::None;
+        }
+        match finished {
+            Finished::Checked(checked) => match warning(&checked.prepared) {
+                None => self.run_transfer(*checked),
+                Some(message) => {
+                    self.overlay = Overlay::Confirm {
+                        title: format!("{} anyway", verb(checked.request.is_move)),
+                        message,
+                        action: ConfirmAction::Checked(checked),
+                    }
+                }
+            },
+            Finished::Carried(is_move, carried) => {
+                for pane in &self.panes {
+                    let _ = pane.core.refresh().await;
+                }
+                match carried {
+                    Ok(left) if left.is_empty() => {}
+                    Ok(left) => self.set_message("Left out", listed(&left)),
+                    Err(common::AppError::Cancelled) => {}
+                    Err(why) => {
+                        self.set_message(&format!("{} failed", verb(is_move)), why.to_string())
+                    }
+                }
             }
-            moved.push(src_rel);
         }
-        if move_it && !moved.is_empty() {
-            let _ = src_provider.delete_entries(moved).await;
-            let _ = src_core.refresh().await;
-        }
-        let _ = dst_core.refresh().await;
-        let refused = refused.join("\n");
-        match trouble {
-            Some((what, why)) if refused.is_empty() => self.set_message(what, why),
-            Some((what, why)) => self.set_message(what, format!("{why}\n{refused}")),
-            None if !refused.is_empty() => self.set_message("Skipped", refused),
-            None => {}
-        }
+    }
+}
+
+fn warning(prepared: &Prepared) -> Option<String> {
+    if prepared.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(folder) = &prepared.unchecked {
+        parts.push(format!(
+            "{folder} cannot be read: what is already there may be replaced"
+        ));
+    }
+    if !prepared.replaces.is_empty() {
+        parts.push(format!(
+            "Already there and will be replaced:\n{}",
+            listed(&prepared.replaces)
+        ));
+    }
+    if !prepared.left_out().is_empty() {
+        parts.push(format!("Will be skipped:\n{}", listed(prepared.left_out())));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn verb(move_it: bool) -> &'static str {
+    if move_it {
+        "Move"
+    } else {
+        "Copy"
     }
 }

@@ -10,9 +10,12 @@ publish = false
 # command dispatcher (GTK app: on the GLib loop; webserver-app: a tokio LocalSet) and
 [dependencies]
 common = { workspace = true }
+fm-core = { workspace = true }
+transfer-core = { workspace = true }
 actix-web = { workspace = true }
 actix-ws = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.36", features = ["full", "rt-multi-thread"] }
 async-trait = "0.1"
+futures = "0.3"

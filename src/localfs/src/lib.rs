@@ -31,17 +31,3 @@ pub fn hostname() -> String {
         })
         .clone()
 }
-
-pub(crate) fn spawn_local<F>(fut: F)
-where
-    F: std::future::Future<Output = ()> + 'static,
-{
-    #[cfg(feature = "gtk")]
-    {
-        gtk::glib::spawn_future_local(fut);
-    }
-    #[cfg(not(feature = "gtk"))]
-    {
-        tokio::task::spawn_local(fut);
-    }
-}

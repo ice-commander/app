@@ -25,6 +25,7 @@ ic-i18n = { workspace = true }
 base64 = "0.22"
 ic-plugin-api = { workspace = true }
 panel-core = { workspace = true }
+transfer-core = { workspace = true }
 localfs = { path = "../localfs", default-features = false }
 fm-core = { workspace = true }
 common = { workspace = true }

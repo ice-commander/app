@@ -22,6 +22,7 @@ pub(crate) struct App {
     pub(crate) plugin_actions: Vec<ic_plugin_host::FsAction>,
     pub(crate) picked: std::rc::Rc<std::cell::RefCell<Vec<ic_plugin_host::SelectedItem>>>,
     pub(crate) overlay: Overlay,
+    pub(crate) job: Option<crate::fileops::Job>,
     pub(crate) should_quit: bool,
 }
 
@@ -383,15 +384,21 @@ impl App {
                     {
                         match action {
                             ConfirmAction::Delete { rels } => self.do_delete(rels).await,
-                            ConfirmAction::Transfer { move_it, items } => {
-                                self.do_transfer(move_it, items).await
+                            ConfirmAction::Transfer { move_it, paths } => {
+                                self.check_transfer(move_it, paths)
                             }
+                            ConfirmAction::Checked(checked) => self.run_transfer(*checked),
                         }
                     }
                 }
                 _ => self.overlay = Overlay::None,
             },
             Overlay::Message { .. } => self.overlay = Overlay::None,
+            Overlay::Transfer { cancel, .. } => {
+                if key.code == KeyCode::Esc {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             Overlay::Sources { items, cursor } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     *cursor = cursor.saturating_sub(1);
@@ -583,6 +590,7 @@ mod hearing_the_plugins {
             plugin_actions: Vec::new(),
             picked: Rc::new(std::cell::RefCell::new(Vec::new())),
             overlay: crate::overlay::Overlay::None,
+            job: None,
             should_quit: false,
         }
     }
@@ -801,6 +809,7 @@ mod what_a_plugin_is_handed {
             plugin_actions: Vec::new(),
             picked: Rc::new(RefCell::new(Vec::new())),
             overlay: crate::overlay::Overlay::None,
+            job: None,
             should_quit: false,
         }
     }
@@ -1061,6 +1070,7 @@ mod the_folders_own_buttons {
             plugin_actions: ic_plugin_host::fs_actions(),
             picked: Rc::new(std::cell::RefCell::new(Vec::new())),
             overlay: crate::overlay::Overlay::None,
+            job: None,
             should_quit: false,
         }
     }

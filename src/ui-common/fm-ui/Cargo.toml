@@ -13,6 +13,7 @@ client-config = { workspace = true }
 chrono = "0.4"
 ic-i18n = { workspace = true }
 fm-core = { workspace = true }
+futures = "0.3"
 once_cell = "1.19"
 ic-svg-gtk = { workspace = true }
 

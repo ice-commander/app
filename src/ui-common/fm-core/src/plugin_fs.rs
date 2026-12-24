@@ -11,6 +11,10 @@ fn cstr(ptr: *const c_char) -> String {
     unsafe { CStr::from_ptr(ptr) }.to_string_lossy().to_string()
 }
 
+fn c_string(text: String) -> Result<CString, common::AppError> {
+    CString::new(text).map_err(|e| common::AppError::Other(e.to_string()))
+}
+
 type Spawner = std::rc::Rc<dyn Fn(std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>)>;
 
 fn filesystems() -> &'static std::sync::Mutex<Vec<FsPlugin>> {
@@ -160,11 +164,6 @@ impl FsPlugin {
     }
     fn on_disk_fn(&self) -> Option<ic_plugin_api::IcFsOnDiskFn> {
         fs_call!(self, on_disk, ic_plugin_api::IcFsOnDiskFn)
-    }
-    fn can_be_watched(&self) -> bool {
-        self.stream_open_fn().is_some()
-            && self.stream_read_fn().is_some()
-            && self.stream_close_fn().is_some()
     }
     pub fn carries_a_shell(&self) -> bool {
         self.shell_open_fn().is_some()
@@ -347,152 +346,253 @@ fn open_standing(
     (handle, source)
 }
 
-struct Carried(ic_plugin_api::IcFsHandle);
+struct Carried(ic_plugin_api::IcShellHandle);
 unsafe impl Send for Carried {}
 
-struct CarriedStream(ic_plugin_api::IcFsStream);
-unsafe impl Send for CarriedStream {}
-
-struct StreamArm {
-    stream: ic_plugin_api::IcFsStream,
-    busy: Arc<Mutex<()>>,
+async fn run<T: Send + 'static>(
     off_thread: bool,
-    gone: Arc<AtomicBool>,
-}
-
-impl StreamArm {
-    async fn run<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(ic_plugin_api::IcFsStream) -> T + Send + 'static,
-    ) -> Result<T, common::AppError> {
-        let carried = CarriedStream(self.stream);
-        let runtime = match (self.off_thread, tokio::runtime::Handle::try_current()) {
-            (true, Ok(runtime)) => runtime,
-            _ => {
-                let _inside = self.busy.lock();
-                return Ok(work(carried.0));
-            }
-        };
-        let busy = self.busy.clone();
-        let gone = self.gone.clone();
-        runtime
-            .spawn_blocking(move || {
-                let carried = carried;
-                let _inside = busy.lock();
-                (!gone.load(Ordering::Relaxed)).then(|| work(carried.0))
-            })
+    work: impl FnOnce() -> Result<T, common::AppError> + Send + 'static,
+) -> Result<T, common::AppError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if off_thread => runtime
+            .spawn_blocking(work)
             .await
-            .map_err(|e| common::AppError::Other(e.to_string()))?
-            .ok_or_else(|| common::AppError::Other("the stream is already closed".to_string()))
+            .map_err(|e| common::AppError::Other(e.to_string()))?,
+        _ => work(),
     }
 }
 
-struct PluginRead {
-    arm: StreamArm,
-    read: ic_plugin_api::IcFsStreamReadFn,
-    close: ic_plugin_api::IcFsStreamCloseFn,
-    spent: bool,
+struct Mount {
+    plugin: FsPlugin,
+    handle: ic_plugin_api::IcFsHandle,
+    /// The filesystem the plugin was let into, and where its file stands on
+    /// this machine. Both live exactly as long as the open mount.
+    let_into: ic_plugin_api::IcFsSource,
+    standing: Option<crate::host_fs::Staged>,
+    /// Held for as long as the plugin is inside one of its own calls.
+    ///
+    /// A connection's work runs on a worker thread while the interface keeps
+    /// asking this mount cheap questions — which button is pressed, has it a
+    /// terminal — from the thread that draws. Those questions go into the same
+    /// plugin handle, and a plugin holds it as one `&mut` of its own; two at
+    /// once is not a race the plugin can defend itself against.
+    busy: Mutex<()>,
+    off_thread: bool,
 }
 
-impl Drop for PluginRead {
+unsafe impl Send for Mount {}
+unsafe impl Sync for Mount {}
+
+impl Mount {
+    fn over(
+        plugin: FsPlugin,
+        (handle, let_into): (ic_plugin_api::IcFsHandle, ic_plugin_api::IcFsSource),
+        standing: Option<crate::host_fs::Staged>,
+        off_thread: bool,
+    ) -> Option<Arc<Mount>> {
+        (!handle.is_null()).then(|| {
+            Arc::new(Mount {
+                plugin,
+                handle,
+                let_into,
+                standing,
+                busy: Mutex::new(()),
+                off_thread,
+            })
+        })
+    }
+
+    fn reason(&self) -> Option<common::AppError> {
+        let said = (self
+            .plugin
+            .last_error_fn()
+            .expect("checked at registration"))(self.handle);
+        let text = cstr(said);
+        (!text.is_empty()).then_some(common::AppError::Other(text))
+    }
+
+    fn ask<T>(
+        &self,
+        work: impl FnOnce(ic_plugin_api::IcFsHandle) -> Option<T>,
+    ) -> Result<T, common::AppError> {
+        let _inside = self.busy.lock();
+        work(self.handle).ok_or_else(|| {
+            self.reason().unwrap_or_else(|| {
+                common::AppError::Other("the plugin reported no reason".to_string())
+            })
+        })
+    }
+
+    async fn call<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(ic_plugin_api::IcFsHandle) -> Option<T> + Send + 'static,
+    ) -> Result<T, common::AppError> {
+        let mount = self.clone();
+        run(self.off_thread, move || mount.ask(work)).await
+    }
+
+    /// Carries a nested mount back to where it came from.
+    ///
+    /// A mount standing on a disk has nowhere to be carried: the plugin wrote
+    /// into the real file through the host, and there it already is. A mount
+    /// standing on a copy — because its file is on a server — is written back
+    /// whole, which is the one fetch and the one upload the application has
+    /// always done for those.
+    async fn put_back(self: &Arc<Self>, source: &Source) -> Result<(), common::AppError> {
+        let (
+            Source::Nested {
+                parent,
+                relative_path,
+            },
+            Some(standing),
+        ) = (source, &self.standing)
+        else {
+            return Ok(());
+        };
+        // A mount standing on the real file has already written where it
+        // stands, and one that wrote nothing has nothing to carry: putting
+        // a file back anyway would overwrite one that is already right.
+        if !standing.was_written() {
+            return Ok(());
+        }
+        let (mount, at) = (self.clone(), standing.at());
+        let whole = run(self.off_thread, move || {
+            let _inside = mount.busy.lock();
+            std::fs::read(at).map_err(|e| common::AppError::Other(e.to_string()))
+        })
+        .await?;
+        parent
+            .write_file(relative_path.clone(), whole, None, None)
+            .await
+    }
+}
+
+impl Drop for Mount {
     fn drop(&mut self) {
-        if self.spent {
+        (self.plugin.close_fn().expect("checked at registration"))(self.handle);
+        // After the mount, never before: the plugin may read through the
+        // source while it is closing.
+        crate::host_fs::HostSource::close(self.let_into);
+    }
+}
+
+struct Stream {
+    mount: Arc<Mount>,
+    raw: ic_plugin_api::IcFsStream,
+    close: ic_plugin_api::IcFsStreamCloseFn,
+    abort: Option<ic_plugin_api::IcFsStreamAbortFn>,
+    closed: AtomicBool,
+}
+
+unsafe impl Send for Stream {}
+unsafe impl Sync for Stream {}
+
+impl Stream {
+    async fn ask<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Stream) -> Option<T> + Send + 'static,
+    ) -> Result<T, common::AppError> {
+        let stream = self.clone();
+        run(self.mount.off_thread, move || {
+            stream.mount.ask(|_| {
+                if stream.closed.load(Ordering::Relaxed) {
+                    return None;
+                }
+                work(&stream)
+            })
+        })
+        .await
+    }
+
+    fn finish(&self) -> Option<()> {
+        self.closed.store(true, Ordering::Relaxed);
+        ((self.close)(self.raw) == ic_plugin_api::IC_OK).then_some(())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if *self.closed.get_mut() {
             return;
         }
-        let _inside = self.arm.busy.lock();
-        self.arm.gone.store(true, Ordering::Relaxed);
-        (self.close)(self.arm.stream);
+        let _inside = self.mount.busy.lock();
+        match self.abort {
+            Some(abort) => abort(self.raw),
+            None => {
+                (self.close)(self.raw);
+            }
+        }
     }
+}
+
+const WINDOW: usize = 256 * 1024;
+
+struct PluginRead {
+    stream: Arc<Stream>,
+    read: ic_plugin_api::IcFsStreamReadFn,
+    ended: bool,
 }
 
 #[async_trait::async_trait(?Send)]
 impl crate::rpc::ReadStream for PluginRead {
     async fn fill(&mut self, into: &mut [u8]) -> Result<usize, common::AppError> {
-        let read = self.read;
-        let room = into.len();
-        let (n, filled) = self
-            .arm
-            .run(move |stream| {
+        if self.ended {
+            return Ok(0);
+        }
+        let (read, room) = (self.read, into.len());
+        let filled = self
+            .stream
+            .ask(move |stream| {
                 let mut held = vec![0u8; room];
-                let n = read(stream, held.as_mut_ptr(), room as u64);
-                (n, held)
+                let got = read(stream.raw, held.as_mut_ptr(), room as u64);
+                held.truncate(usize::try_from(got).ok()?);
+                if held.is_empty() {
+                    stream.finish()?;
+                }
+                Some(held)
             })
             .await?;
-        if n < 0 {
-            return Err(common::AppError::Other(
-                "the filesystem stopped part way through the file".to_string(),
-            ));
-        }
-        let got = (n as usize).min(room);
-        into[..got].copy_from_slice(&filled[..got]);
-        if got == 0 && !self.spent {
-            self.spent = true;
-            let close = self.close;
-            if self.arm.run(move |stream| close(stream)).await? != ic_plugin_api::IC_OK {
-                return Err(common::AppError::Other(
-                    "the filesystem could not finish reading the file".to_string(),
-                ));
-            }
-        }
-        Ok(got)
+        self.ended = filled.is_empty();
+        into[..filled.len()].copy_from_slice(&filled);
+        Ok(filled.len())
     }
 }
 
 struct PluginWrite {
-    arm: StreamArm,
+    stream: Arc<Stream>,
     write: ic_plugin_api::IcFsStreamWriteFn,
-    close: ic_plugin_api::IcFsStreamCloseFn,
-    abort: Option<ic_plugin_api::IcFsStreamAbortFn>,
-    spent: bool,
+    source: Source,
 }
 
-impl Drop for PluginWrite {
-    fn drop(&mut self) {
-        if self.spent {
-            return;
+impl PluginWrite {
+    async fn carry(&self, bytes: Vec<u8>, report: impl Fn(u64)) -> Result<(), common::AppError> {
+        let (write, bytes) = (self.write, Arc::new(bytes));
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let bytes = bytes.clone();
+            sent += self
+                .stream
+                .ask(move |stream| {
+                    let piece = &bytes[sent..bytes.len().min(sent + WINDOW)];
+                    let took = write(stream.raw, piece.as_ptr(), piece.len() as u64);
+                    (took > 0).then(|| (took as usize).min(piece.len()))
+                })
+                .await?;
+            report(sent as u64);
         }
-        let _inside = self.arm.busy.lock();
-        self.arm.gone.store(true, Ordering::Relaxed);
-        match self.abort {
-            Some(abort) => abort(self.arm.stream),
-            None => {
-                (self.close)(self.arm.stream);
-            }
-        }
+        Ok(())
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl crate::rpc::WriteStream for PluginWrite {
     async fn put(&mut self, bytes: &[u8]) -> Result<(), common::AppError> {
-        let write = self.write;
-        let mut sent = 0usize;
-        while sent < bytes.len() {
-            let piece = bytes[sent..].to_vec();
-            let took = self
-                .arm
-                .run(move |stream| write(stream, piece.as_ptr(), piece.len() as u64))
-                .await?;
-            if took <= 0 {
-                return Err(common::AppError::Other(
-                    "the filesystem took none of what was written".to_string(),
-                ));
-            }
-            sent += (took as usize).min(bytes.len() - sent);
-        }
-        Ok(())
+        self.carry(bytes.to_vec(), |_| ()).await
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<(), common::AppError> {
-        self.spent = true;
-        let close = self.close;
-        let flushed = self.arm.run(move |stream| close(stream)).await?;
-        if flushed != ic_plugin_api::IC_OK {
-            return Err(common::AppError::Other(
-                "the filesystem would not finish the file".to_string(),
-            ));
-        }
-        Ok(())
+    async fn finish(self: Box<Self>) -> Result<(), common::AppError> {
+        self.stream.ask(Stream::finish).await?;
+        self.stream.mount.put_back(&self.source).await
     }
 }
 
@@ -552,22 +652,10 @@ pub struct PluginFsRpc {
     plugin: FsPlugin,
     source: Source,
     shown: Option<Shown>,
-    handle: std::cell::Cell<ic_plugin_api::IcFsHandle>,
-    /// The filesystem the plugin was let into, and where its file stands on
-    /// this machine. Both live exactly as long as the open mount.
-    let_into: std::cell::Cell<ic_plugin_api::IcFsSource>,
-    standing: RefCell<Option<crate::host_fs::Staged>>,
+    open: std::cell::OnceCell<Arc<Mount>>,
     /// What the last listing said this mount's own columns are. Kept because
     /// the panel asks for them after the listing, from the frontend's thread.
     columns: RefCell<Vec<crate::rpc::ColumnSpec>>,
-    /// Held for as long as the plugin is inside one of its own calls.
-    ///
-    /// A connection's work runs on a worker thread while the interface keeps
-    /// asking this mount cheap questions — which button is pressed, has it a
-    /// terminal — from the thread that draws. Those questions go into the same
-    /// plugin handle, and a plugin holds it as one `&mut` of its own; two at
-    /// once is not a race the plugin can defend itself against.
-    busy: Arc<Mutex<()>>,
     /// The last answer to each of those questions, for when the plugin is busy.
     /// Being one listing out of date is better than waiting for a server.
     said: RefCell<Asked>,
@@ -578,6 +666,7 @@ pub struct PluginFsRpc {
 struct Asked {
     actions: std::collections::HashMap<String, u32>,
     terminal: Option<bool>,
+    read_only: Option<bool>,
 }
 
 /// The columns a mount declared, in the order it declared them. Ones with no
@@ -606,20 +695,13 @@ impl PluginFsRpc {
         relative_path_in_parent: String,
         parent: std::rc::Rc<dyn crate::rpc::FileSystemRpc>,
     ) -> Self {
-        Self {
+        Self::over(
             plugin,
-            source: Source::Nested {
+            Source::Nested {
                 parent,
                 relative_path: relative_path_in_parent,
             },
-            shown: None,
-            handle: std::cell::Cell::new(std::ptr::null_mut()),
-            let_into: std::cell::Cell::new(std::ptr::null_mut()),
-            standing: RefCell::new(None),
-            columns: RefCell::new(Vec::new()),
-            busy: Arc::new(Mutex::new(())),
-            said: RefCell::new(Asked::default()),
-        }
+        )
     }
 
     pub fn for_connection(
@@ -628,20 +710,24 @@ impl PluginFsRpc {
         kind: String,
         settings_json: String,
     ) -> Self {
-        Self {
+        Self::over(
             plugin,
-            source: Source::Connection {
+            Source::Connection {
                 kind,
                 opens_with: settings_json.clone().into_bytes(),
                 settings: settings_json.into_bytes(),
                 open,
             },
+        )
+    }
+
+    fn over(plugin: FsPlugin, source: Source) -> Self {
+        Self {
+            plugin,
+            source,
             shown: None,
-            handle: std::cell::Cell::new(std::ptr::null_mut()),
-            let_into: std::cell::Cell::new(std::ptr::null_mut()),
-            standing: RefCell::new(None),
+            open: std::cell::OnceCell::new(),
             columns: RefCell::new(Vec::new()),
-            busy: Arc::new(Mutex::new(())),
             said: RefCell::new(Asked::default()),
         }
     }
@@ -679,172 +765,80 @@ impl PluginFsRpc {
         }
     }
 
-    async fn read_streaming(
+    async fn call<T: Send + 'static>(
         &self,
-        path: String,
-        progress_callback: Option<Box<dyn Fn(u64) + 'static>>,
-    ) -> Result<Vec<u8>, common::AppError> {
-        const WINDOW: usize = 256 * 1024;
-
-        let wanted = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
-        let open = self.plugin.stream_open_fn().expect("checked by the caller");
-        let read = self.plugin.stream_read_fn().expect("checked by the caller");
-        let close = self
-            .plugin
-            .stream_close_fn()
-            .expect("checked by the caller");
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<u8>, ()>>();
-        let reading = self.call(move |handle| {
-            let stream = open(
-                handle,
-                wanted.as_ptr(),
-                ic_plugin_api::IC_OPEN_READ,
-                ic_plugin_api::IC_SIZE_UNKNOWN,
-            );
-            if stream.is_null() {
-                let _ = tx.send(Err(()));
-                return;
-            }
-            let mut arrived = vec![0u8; WINDOW];
-            loop {
-                let got = read(stream, arrived.as_mut_ptr(), WINDOW as u64);
-                if got < 0 {
-                    let _ = tx.send(Err(()));
-                    break;
-                }
-                if got == 0 {
-                    break;
-                }
-                let got = (got as usize).min(WINDOW);
-                if tx.send(Ok(arrived[..got].to_vec())).is_err() {
-                    break;
-                }
-            }
-            close(stream);
-        });
-
-        let mut whole: Vec<u8> = Vec::new();
-        let mut failed = false;
-        let collecting = async {
-            while let Some(arrived) = rx.recv().await {
-                match arrived {
-                    Ok(arrived) => {
-                        whole.extend_from_slice(&arrived);
-                        if let Some(cb) = progress_callback.as_ref() {
-                            cb(whole.len() as u64);
-                        }
-                    }
-                    Err(()) => failed = true,
-                }
-            }
-        };
-
-        let (reading, ()) = tokio::join!(reading, collecting);
-        reading?;
-        if failed {
-            return Err(self.error_of(self.handle.get()));
-        }
-        Ok(whole)
+        work: impl FnOnce(ic_plugin_api::IcFsHandle) -> Option<T> + Send + 'static,
+    ) -> Result<T, common::AppError> {
+        self.ensure_open().await?.call(work).await
     }
 
-    async fn write_streaming(
+    async fn change(
         &self,
-        path: String,
-        content: Vec<u8>,
-        permissions: Option<u32>,
-        progress_callback: Option<Box<dyn Fn(u64) + 'static>>,
+        work: impl FnOnce(ic_plugin_api::IcFsHandle) -> Option<()> + Send + 'static,
     ) -> Result<(), common::AppError> {
-        const WINDOW: usize = 256 * 1024;
-
-        let wanted = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
-        let open = self.plugin.stream_open_fn().expect("checked by the caller");
-        let write = self
-            .plugin
-            .stream_write_fn()
-            .expect("checked by the caller");
-        let close = self
-            .plugin
-            .stream_close_fn()
-            .expect("checked by the caller");
-        let chmod = permissions.zip(self.plugin.set_permissions_fn());
-        let abort = self.plugin.stream_abort_fn();
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
-        let writing = self.call(move |handle| {
-            let stream = open(
-                handle,
-                wanted.as_ptr(),
-                ic_plugin_api::IC_OPEN_WRITE,
-                content.len() as u64,
-            );
-            if stream.is_null() {
-                return false;
-            }
-            let mut sent = 0usize;
-            while sent < content.len() {
-                let end = (sent + WINDOW).min(content.len());
-                let took = write(stream, content[sent..end].as_ptr(), (end - sent) as u64);
-                if took <= 0 {
-                    match abort {
-                        Some(abort) => abort(stream),
-                        None => {
-                            close(stream);
-                        }
-                    }
-                    return false;
-                }
-                sent += (took as usize).min(end - sent);
-                let _ = tx.send(sent as u64);
-            }
-            let wrote = close(stream) == ic_plugin_api::IC_OK;
-            if let (true, Some((mode, chmod))) = (wrote, chmod) {
-                let _ = chmod(handle, wanted.as_ptr(), mode & 0o7777);
-            }
-            wrote
-        });
-
-        let reporting = async {
-            while let Some(sent) = rx.recv().await {
-                if let Some(cb) = progress_callback.as_ref() {
-                    cb(sent);
-                }
-            }
-        };
-
-        let (writing, ()) = tokio::join!(writing, reporting);
-        if !writing? {
-            return Err(self.error_of(self.handle.get()));
-        }
-        self.put_back().await
+        let mount = self.ensure_open().await?;
+        mount.call(work).await?;
+        mount.put_back(&self.source).await
     }
 
-    async fn call<T>(
+    async fn open_stream(
         &self,
-        work: impl FnOnce(ic_plugin_api::IcFsHandle) -> T + Send + 'static,
-    ) -> Result<T, common::AppError>
-    where
-        T: Send + 'static,
-    {
-        let handle = self.ensure_open().await?;
-        if !self.reaches_outside() {
-            let _inside = self.busy.lock();
-            return Ok(work(handle));
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            let _inside = self.busy.lock();
-            return Ok(work(handle));
+        path: String,
+        mode: u32,
+        size: Option<u64>,
+        permissions: Option<u32>,
+    ) -> Result<Option<Arc<Stream>>, common::AppError> {
+        let (Some(open), Some(close)) =
+            (self.plugin.stream_open_fn(), self.plugin.stream_close_fn())
+        else {
+            return Ok(None);
         };
-        let carried = Carried(handle);
-        let busy = self.busy.clone();
-        runtime
-            .spawn_blocking(move || {
-                let carried = carried;
-                let _inside = busy.lock();
-                work(carried.0)
-            })
-            .await
-            .map_err(|e| common::AppError::Other(e.to_string()))
+        let wanted = c_string(path)?;
+        let size = size.unwrap_or(ic_plugin_api::IC_SIZE_UNKNOWN);
+        let chmod = permissions.zip(self.plugin.set_permissions_fn());
+        let abort = self
+            .plugin
+            .stream_abort_fn()
+            .filter(|_| mode == ic_plugin_api::IC_OPEN_WRITE);
+        let mount = self.ensure_open().await?;
+        run(mount.off_thread, move || {
+            let inside = mount.busy.lock();
+            let raw = open(mount.handle, wanted.as_ptr(), mode, size);
+            if raw.is_null() {
+                return mount.reason().map_or(Ok(None), Err);
+            }
+            if let Some((mode, chmod)) = chmod {
+                let _ = chmod(mount.handle, wanted.as_ptr(), mode & 0o7777);
+            }
+            drop(inside);
+            Ok(Some(Arc::new(Stream {
+                mount,
+                raw,
+                close,
+                abort,
+                closed: AtomicBool::new(false),
+            })))
+        })
+        .await
+    }
+
+    async fn writing(
+        &self,
+        path: String,
+        permissions: Option<u32>,
+        size: Option<u64>,
+    ) -> Result<Option<PluginWrite>, common::AppError> {
+        let Some(write) = self.plugin.stream_write_fn() else {
+            return Ok(None);
+        };
+        let stream = self
+            .open_stream(path, ic_plugin_api::IC_OPEN_WRITE, size, permissions)
+            .await?;
+        Ok(stream.map(|stream| PluginWrite {
+            stream,
+            write,
+            source: self.source.clone(),
+        }))
     }
 
     /// Asks the plugin something small, or answers from what it said last time
@@ -852,22 +846,31 @@ impl PluginFsRpc {
     /// thread that draws takes, and a listing on a slow server must not stop a
     /// toolbar from being painted.
     fn ask_if_free<T>(&self, ask: impl FnOnce(ic_plugin_api::IcFsHandle) -> T) -> Option<T> {
-        let handle = self.handle.get();
-        if handle.is_null() {
-            return None;
-        }
-        let _inside = self.busy.try_lock().ok()?;
-        Some(ask(handle))
+        let mount = self.open.get()?;
+        let _inside = mount.busy.try_lock().ok()?;
+        Some(ask(mount.handle))
     }
 
-    async fn ensure_open(&self) -> Result<ic_plugin_api::IcFsHandle, common::AppError> {
-        let existing = self.handle.get();
-        if !existing.is_null() {
-            return Ok(existing);
+    async fn ensure_open(&self) -> Result<Arc<Mount>, common::AppError> {
+        if let Some(mount) = self.open.get() {
+            return Ok(mount.clone());
         }
-        let mut opened_on = std::ptr::null_mut();
-        let mut stood_on = None;
-        let handle = match &self.source {
+        let opened = self.opened().await?;
+        let mount = self.open.get_or_init(|| opened.clone()).clone();
+        if Arc::ptr_eq(&mount, &opened) && self.reaches_outside() {
+            // A new connection to a server is a new look at it. Its name is
+            // the same as last time on purpose — two tabs on one server share
+            // what they read — so opening it again is the moment to say that
+            // whatever was remembered from a previous session must be read
+            // once more. What is remembered stays drawable until it is.
+            crate::listing::forget_below(&crate::rpc::FileSystemRpc::fs_id(self));
+        }
+        Ok(mount)
+    }
+
+    async fn opened(&self) -> Result<Arc<Mount>, common::AppError> {
+        let plugin = self.plugin.clone();
+        let mount = match &self.source {
             Source::Nested {
                 parent,
                 relative_path,
@@ -876,61 +879,32 @@ impl PluginFsRpc {
                 // the path it lives at, never its bytes: an archive on a disk
                 // is read where it lies, however large it is.
                 let standing = crate::host_fs::stage(parent, relative_path).await?;
-                let (handle, source) = open_standing(&self.plugin, &standing, &parent.fs_id());
-                opened_on = source;
-                stood_on = Some(standing);
-                handle
+                let opened = open_standing(&plugin, &standing, &parent.fs_id());
+                Mount::over(plugin, opened, Some(standing), self.reaches_outside())
             }
             Source::Connection {
-                opens_with: settings,
-                open,
-                ..
+                opens_with, open, ..
             } => {
-                let carried = Carried(self.plugin.user_data as *mut c_void);
-                let settings = settings.clone();
-                let open = *open;
-                match tokio::runtime::Handle::try_current() {
-                    Ok(runtime) => {
-                        runtime
-                            .spawn_blocking(move || {
-                                let carried = carried;
-                                Carried(open(settings.as_ptr(), settings.len() as u64, carried.0))
-                            })
-                            .await
-                            .map_err(|e| common::AppError::Other(e.to_string()))?
-                            .0
-                    }
-                    Err(_) => open(
+                let (settings, open) = (opens_with.clone(), *open);
+                run(true, move || {
+                    let handle = open(
                         settings.as_ptr(),
                         settings.len() as u64,
-                        self.plugin.user_data as *mut c_void,
-                    ),
-                }
+                        plugin.user_data as *mut c_void,
+                    );
+                    Ok(Mount::over(
+                        plugin,
+                        (handle, std::ptr::null_mut()),
+                        None,
+                        true,
+                    ))
+                })
+                .await?
             }
         };
-        if handle.is_null() {
-            return Err(common::AppError::Other(
-                "the plugin could not open this source".to_string(),
-            ));
-        }
-        let winner = self.handle.get();
-        if !winner.is_null() {
-            (self.plugin.close_fn().expect("checked at registration"))(handle);
-            crate::host_fs::HostSource::close(opened_on);
-            return Ok(winner);
-        }
-        self.handle.set(handle);
-        self.let_into.set(opened_on);
-        *self.standing.borrow_mut() = stood_on;
-        if self.reaches_outside() {
-            // A new connection to a server is a new look at it. Its name is
-            // the same as last time on purpose — two tabs on one server share
-            // what they read — so opening it again is the moment to say that
-            // whatever was remembered from a previous session must be read
-            // once more. What is remembered stays drawable until it is.
-            crate::listing::forget_below(&crate::rpc::FileSystemRpc::fs_id(self));
-        }
-        Ok(handle)
+        mount.ok_or_else(|| {
+            common::AppError::Other("the plugin could not open this source".to_string())
+        })
     }
 
     fn read_only_error() -> common::AppError {
@@ -941,67 +915,6 @@ impl PluginFsRpc {
         let trimmed = parent.trim_end_matches('/');
         format!("{trimmed}/{name}")
     }
-
-    /// Carries a nested mount back to where it came from.
-    ///
-    /// A mount standing on a disk has nowhere to be carried: the plugin wrote
-    /// into the real file through the host, and there it already is. A mount
-    /// standing on a copy — because its file is on a server — is written back
-    /// whole, which is the one fetch and the one upload the application has
-    /// always done for those.
-    async fn put_back(&self) -> Result<(), common::AppError> {
-        let Source::Nested {
-            parent,
-            relative_path,
-        } = &self.source
-        else {
-            return Ok(());
-        };
-        let copied = {
-            let standing = self.standing.borrow();
-            let Some(standing) = standing.as_ref() else {
-                return Ok(());
-            };
-            // A mount standing on the real file has already written where it
-            // stands, and one that wrote nothing has nothing to carry: putting
-            // a file back anyway would overwrite one that is already right.
-            if !standing.was_written() {
-                return Ok(());
-            }
-            standing.at()
-        };
-        let whole = std::fs::read(&copied).map_err(|e| common::AppError::Other(e.to_string()))?;
-        parent
-            .write_file(relative_path.clone(), whole, None, None)
-            .await
-    }
-
-    fn error_of(&self, handle: ic_plugin_api::IcFsHandle) -> common::AppError {
-        let ptr = (self
-            .plugin
-            .last_error_fn()
-            .expect("checked at registration"))(handle);
-        let text = if ptr.is_null() {
-            "the plugin reported no reason".to_string()
-        } else {
-            cstr(ptr)
-        };
-        common::AppError::Other(text)
-    }
-}
-
-impl Drop for PluginFsRpc {
-    fn drop(&mut self) {
-        let handle = self.handle.get();
-        if !handle.is_null() {
-            (self.plugin.close_fn().expect("checked at registration"))(handle);
-            self.handle.set(std::ptr::null_mut());
-        }
-        // After the mount, never before: the plugin may read through the
-        // source while it is closing.
-        crate::host_fs::HostSource::close(self.let_into.get());
-        self.let_into.set(std::ptr::null_mut());
-    }
 }
 
 #[async_trait::async_trait(?Send)]
@@ -1011,29 +924,24 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
     }
 
     fn plugin_mount(&self) -> Option<usize> {
-        let handle = self.handle.get();
-        (!handle.is_null()).then_some(handle as usize)
+        self.open.get().map(|mount| mount.handle as usize)
     }
 
     /// A tick changes what the plugin holds, so this one waits its turn rather
     /// than answering from memory — but it is a click, not a listing, and the
     /// mount it waits for is one the user is already looking at.
     fn toggle_cell(&self, dir: &str, name: &str, column: &str, ticked: bool) -> bool {
-        let handle = self.handle.get();
-        let Some(clicked) = self.plugin.cell_clicked_fn() else {
+        let (Some(clicked), Some(mount)) = (self.plugin.cell_clicked_fn(), self.open.get()) else {
             return false;
         };
-        if handle.is_null() {
-            return false;
-        }
         let (Ok(dir), Ok(name), Ok(column)) =
             (CString::new(dir), CString::new(name), CString::new(column))
         else {
             return false;
         };
-        let _inside = self.busy.lock();
+        let _inside = mount.busy.lock();
         clicked(
-            handle,
+            mount.handle,
             dir.as_ptr(),
             name.as_ptr(),
             column.as_ptr(),
@@ -1097,10 +1005,10 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         &self,
         path: String,
     ) -> Result<Vec<crate::rpc::RemoteFileEntry>, common::AppError> {
-        let wanted = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
+        let wanted = c_string(path)?;
         if let Some(rows) = self.plugin.rows_fn() {
             let columns = self.plugin.columns_fn();
-            let listed = self
+            let (specs, entries) = self
                 .call(move |handle| {
                     let specs = columns.map(|ask| specs_of(ask(handle))).unwrap_or_default();
                     let declared = specs.len();
@@ -1123,34 +1031,29 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
                     })
                 })
                 .await?;
-            let Some((specs, entries)) = listed else {
-                return Err(self.error_of(self.handle.get()));
-            };
             *self.columns.borrow_mut() = specs;
             return Ok(entries);
         }
         let list = self.plugin.list_fn().expect("checked at registration");
-        let listed = self
-            .call(move |handle| {
-                let listing = list(handle, wanted.as_ptr());
-                (!listing.items.is_null()).then(|| {
-                    listing
-                        .as_slice()
-                        .iter()
-                        .map(|e| crate::rpc::RemoteFileEntry {
-                            name: e.name_string(),
-                            is_dir: e.is_directory(),
-                            size: e.size,
-                            modified: e.modified,
-                            permissions: e.permissions_opt(),
-                            extra: Vec::new(),
-                        })
-                        .filter(|e| !e.name.is_empty())
-                        .collect::<Vec<_>>()
-                })
+        self.call(move |handle| {
+            let listing = list(handle, wanted.as_ptr());
+            (!listing.items.is_null()).then(|| {
+                listing
+                    .as_slice()
+                    .iter()
+                    .map(|e| crate::rpc::RemoteFileEntry {
+                        name: e.name_string(),
+                        is_dir: e.is_directory(),
+                        size: e.size,
+                        modified: e.modified,
+                        permissions: e.permissions_opt(),
+                        extra: Vec::new(),
+                    })
+                    .filter(|e| !e.name.is_empty())
+                    .collect::<Vec<_>>()
             })
-            .await?;
-        listed.ok_or_else(|| self.error_of(self.handle.get()))
+        })
+        .await
     }
 
     async fn read_file(
@@ -1158,10 +1061,21 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         path: String,
         progress_callback: Option<Box<dyn Fn(u64) + 'static>>,
     ) -> Result<Vec<u8>, common::AppError> {
-        if self.plugin.can_be_watched() {
-            return self.read_streaming(path, progress_callback).await;
+        if let Some(mut stream) = self.open_read(path.clone(), None).await? {
+            let mut window = vec![0u8; WINDOW];
+            let mut whole = Vec::new();
+            loop {
+                let got = stream.fill(&mut window).await?;
+                if got == 0 {
+                    return Ok(whole);
+                }
+                whole.extend_from_slice(&window[..got]);
+                if let Some(cb) = progress_callback.as_ref() {
+                    cb(whole.len() as u64);
+                }
+            }
         }
-        let wanted = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
+        let wanted = c_string(path)?;
         let read = self.plugin.read_fn().expect("checked at registration");
         let owned = self
             .call(move |handle| {
@@ -1169,9 +1083,6 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
                 (!bytes.data.is_null()).then(|| bytes.as_slice().to_vec())
             })
             .await?;
-        let Some(owned) = owned else {
-            return Err(self.error_of(self.handle.get()));
-        };
         if let Some(cb) = progress_callback {
             cb(owned.len() as u64);
         }
@@ -1187,59 +1098,42 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         let Some(create) = self.plugin.create_dir_fn() else {
             return Err(Self::read_only_error());
         };
-        let wanted = CString::new(Self::joined(&parent_path, &dir_name))
-            .map_err(|e| common::AppError::Other(e.to_string()))?;
+        let wanted = c_string(Self::joined(&parent_path, &dir_name))?;
         let chmod = permissions.zip(self.plugin.set_permissions_fn());
-        let done = self
-            .call(move |handle| {
-                let made = create(handle, wanted.as_ptr()) == ic_plugin_api::IC_OK;
-                if let (true, Some((mode, chmod))) = (made, chmod) {
-                    // Best effort, as the old SFTP setstat after mkdir was.
-                    let _ = chmod(handle, wanted.as_ptr(), mode & 0o7777);
-                }
-                made
-            })
-            .await?;
-        if !done {
-            return Err(self.error_of(self.handle.get()));
-        }
-        self.put_back().await
+        self.change(move |handle| {
+            let made = create(handle, wanted.as_ptr()) == ic_plugin_api::IC_OK;
+            if let (true, Some((mode, chmod))) = (made, chmod) {
+                // Best effort, as the old SFTP setstat after mkdir was.
+                let _ = chmod(handle, wanted.as_ptr(), mode & 0o7777);
+            }
+            made.then_some(())
+        })
+        .await
     }
 
     async fn delete_entries(&self, paths: Vec<String>) -> Result<(), common::AppError> {
         let Some(remove) = self.plugin.remove_fn() else {
             return Err(Self::read_only_error());
         };
-        let wanted: Vec<CString> = paths
-            .into_iter()
-            .map(|path| CString::new(path).map_err(|e| common::AppError::Other(e.to_string())))
-            .collect::<Result<_, _>>()?;
-        let done = self
-            .call(move |handle| {
-                wanted
-                    .iter()
-                    .all(|path| remove(handle, path.as_ptr()) == ic_plugin_api::IC_OK)
-            })
-            .await?;
-        if !done {
-            return Err(self.error_of(self.handle.get()));
-        }
-        self.put_back().await
+        let wanted: Vec<CString> = paths.into_iter().map(c_string).collect::<Result<_, _>>()?;
+        self.change(move |handle| {
+            wanted
+                .iter()
+                .all(|path| remove(handle, path.as_ptr()) == ic_plugin_api::IC_OK)
+                .then_some(())
+        })
+        .await
     }
 
     async fn rename_entry(&self, path: String, new: String) -> Result<(), common::AppError> {
         let Some(rename) = self.plugin.rename_fn() else {
             return Err(Self::read_only_error());
         };
-        let from = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
-        let to = CString::new(new).map_err(|e| common::AppError::Other(e.to_string()))?;
-        let done = self
-            .call(move |handle| rename(handle, from.as_ptr(), to.as_ptr()) == ic_plugin_api::IC_OK)
-            .await?;
-        if !done {
-            return Err(self.error_of(self.handle.get()));
-        }
-        self.put_back().await
+        let (from, to) = (c_string(path)?, c_string(new)?);
+        self.change(move |handle| {
+            (rename(handle, from.as_ptr(), to.as_ptr()) == ic_plugin_api::IC_OK).then_some(())
+        })
+        .await
     }
 
     async fn write_file(
@@ -1249,38 +1143,35 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         permissions: Option<u32>,
         progress_callback: Option<Box<dyn Fn(u64) + 'static>>,
     ) -> Result<(), common::AppError> {
-        if self.plugin.stream_open_fn().is_some()
-            && self.plugin.stream_write_fn().is_some()
-            && self.plugin.stream_close_fn().is_some()
+        let written = content.len() as u64;
+        let report = |sent| {
+            if let Some(cb) = progress_callback.as_ref() {
+                cb(sent);
+            }
+        };
+        if let Some(stream) = self
+            .writing(path.clone(), permissions, Some(written))
+            .await?
         {
-            return self
-                .write_streaming(path, content, permissions, progress_callback)
-                .await;
+            stream.carry(content, report).await?;
+            return crate::rpc::WriteStream::finish(Box::new(stream)).await;
         }
         let Some(write) = self.plugin.write_fn() else {
             return Err(Self::read_only_error());
         };
-        let wanted = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
-        let written = content.len() as u64;
+        let wanted = c_string(path)?;
         let chmod = permissions.zip(self.plugin.set_permissions_fn());
-        let done = self
-            .call(move |handle| {
-                let wrote = write(handle, wanted.as_ptr(), content.as_ptr(), written)
-                    == ic_plugin_api::IC_OK;
-                if let (true, Some((mode, chmod))) = (wrote, chmod) {
-                    // Best effort, as the old SFTP setstat after a write was.
-                    let _ = chmod(handle, wanted.as_ptr(), mode & 0o7777);
-                }
-                wrote
-            })
-            .await?;
-        if !done {
-            return Err(self.error_of(self.handle.get()));
-        }
-        self.put_back().await?;
-        if let Some(report) = progress_callback {
-            report(written);
-        }
+        self.change(move |handle| {
+            let wrote =
+                write(handle, wanted.as_ptr(), content.as_ptr(), written) == ic_plugin_api::IC_OK;
+            if let (true, Some((mode, chmod))) = (wrote, chmod) {
+                // Best effort, as the old SFTP setstat after a write was.
+                let _ = chmod(handle, wanted.as_ptr(), mode & 0o7777);
+            }
+            wrote.then_some(())
+        })
+        .await?;
+        report(written);
         Ok(())
     }
 
@@ -1298,27 +1189,26 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
                 "this filesystem cannot change permissions".to_string(),
             ));
         };
-        let wanted = CString::new(path).map_err(|e| common::AppError::Other(e.to_string()))?;
-        let done = self
-            .call(move |handle| {
-                chmod(handle, wanted.as_ptr(), permissions & 0o7777) == ic_plugin_api::IC_OK
-            })
-            .await?;
-        if !done {
-            return Err(self.error_of(self.handle.get()));
-        }
-        self.put_back().await
+        let wanted = c_string(path)?;
+        self.change(move |handle| {
+            (chmod(handle, wanted.as_ptr(), permissions & 0o7777) == ic_plugin_api::IC_OK)
+                .then_some(())
+        })
+        .await
     }
 
     fn is_read_only(&self) -> bool {
-        if !self.plugin.supports_write() {
+        if !self.plugin.supports_write() || self.open.get().is_none() {
             return true;
         }
-        let handle = self.handle.get();
-        if handle.is_null() {
-            return true;
+        let asked = self.plugin.read_only_fn().expect("checked at registration");
+        match self.ask_if_free(|handle| asked(handle) != 0) {
+            Some(answer) => {
+                self.said.borrow_mut().read_only = Some(answer);
+                answer
+            }
+            None => self.said.borrow().read_only.unwrap_or(false),
         }
-        (self.plugin.read_only_fn().expect("checked at registration"))(handle) != 0
     }
 
     fn connection_id(&self) -> Option<String> {
@@ -1377,9 +1267,11 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         let (Ok(from), Ok(to)) = (CString::new(from), CString::new(to)) else {
             return false;
         };
-        self.call(move |handle| copy(handle, from.as_ptr(), to.as_ptr()) == ic_plugin_api::IC_OK)
-            .await
-            .unwrap_or(false)
+        self.call(move |handle| {
+            (copy(handle, from.as_ptr(), to.as_ptr()) == ic_plugin_api::IC_OK).then_some(())
+        })
+        .await
+        .is_ok()
     }
 
     async fn on_disk(&self, path: String) -> Option<String> {
@@ -1391,43 +1283,25 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         })
         .await
         .ok()
-        .flatten()
     }
 
     async fn open_read(
         &self,
         path: String,
         size: Option<u64>,
-    ) -> Option<Box<dyn crate::rpc::ReadStream>> {
-        let open = self.plugin.stream_open_fn()?;
-        let read = self.plugin.stream_read_fn()?;
-        let close = self.plugin.stream_close_fn()?;
-        let wanted = CString::new(path).ok()?;
+    ) -> Result<Option<Box<dyn crate::rpc::ReadStream>>, common::AppError> {
+        let Some(read) = self.plugin.stream_read_fn() else {
+            return Ok(None);
+        };
         let stream = self
-            .call(move |handle| {
-                CarriedStream(open(
-                    handle,
-                    wanted.as_ptr(),
-                    ic_plugin_api::IC_OPEN_READ,
-                    size.unwrap_or(ic_plugin_api::IC_SIZE_UNKNOWN),
-                ))
-            })
-            .await
-            .ok()?
-            .0;
-        if stream.is_null() {
-            return None;
-        }
-        Some(Box::new(PluginRead {
-            arm: StreamArm {
+            .open_stream(path, ic_plugin_api::IC_OPEN_READ, size, None)
+            .await?;
+        Ok(stream.map(|stream| {
+            Box::new(PluginRead {
                 stream,
-                busy: self.busy.clone(),
-                off_thread: self.reaches_outside(),
-                gone: Arc::default(),
-            },
-            read,
-            close,
-            spent: false,
+                read,
+                ended: false,
+            }) as Box<dyn crate::rpc::ReadStream>
         }))
     }
 
@@ -1436,46 +1310,9 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         path: String,
         permissions: Option<u32>,
         size: Option<u64>,
-    ) -> Option<Box<dyn crate::rpc::WriteStream>> {
-        let open = self.plugin.stream_open_fn()?;
-        let write = self.plugin.stream_write_fn()?;
-        let close = self.plugin.stream_close_fn()?;
-        let wanted = CString::new(path).ok()?;
-        let chmod = permissions.zip(self.plugin.set_permissions_fn());
-        let opening = wanted.clone();
-        let stream = self
-            .call(move |handle| {
-                let stream = open(
-                    handle,
-                    opening.as_ptr(),
-                    ic_plugin_api::IC_OPEN_WRITE,
-                    size.unwrap_or(ic_plugin_api::IC_SIZE_UNKNOWN),
-                );
-                if !stream.is_null() {
-                    if let Some((mode, chmod)) = chmod {
-                        let _ = chmod(handle, opening.as_ptr(), mode & 0o7777);
-                    }
-                }
-                CarriedStream(stream)
-            })
-            .await
-            .ok()?
-            .0;
-        if stream.is_null() {
-            return None;
-        }
-        Some(Box::new(PluginWrite {
-            arm: StreamArm {
-                stream,
-                busy: self.busy.clone(),
-                off_thread: self.reaches_outside(),
-                gone: Arc::default(),
-            },
-            write,
-            close,
-            abort: self.plugin.stream_abort_fn(),
-            spent: false,
-        }))
+    ) -> Result<Option<Box<dyn crate::rpc::WriteStream>>, common::AppError> {
+        let stream = self.writing(path, permissions, size).await?;
+        Ok(stream.map(|stream| Box::new(stream) as Box<dyn crate::rpc::WriteStream>))
     }
 
     fn is_local(&self) -> bool {
@@ -1547,12 +1384,12 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         let resize = self.plugin.shell_resize_fn();
         let close = self.plugin.shell_close_fn();
 
-        let handle = self.handle.get();
-        if handle.is_null() {
-            return None;
-        }
+        let mount = self.open.get()?.clone();
         let wanted = CString::new(cwd).ok()?;
-        let shell = open(handle, wanted.as_ptr(), rows as u32, cols as u32);
+        let shell = {
+            let _inside = mount.busy.lock();
+            open(mount.handle, wanted.as_ptr(), rows as u32, cols as u32)
+        };
         if shell.is_null() {
             return None;
         }
@@ -1565,7 +1402,7 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
         std::thread::spawn(move || {
             let carried = carried;
             let shell = carried.0;
-            loop {
+            while !output_tx.is_closed() {
                 while let Ok(bytes) = input_rx.try_recv() {
                     if write(shell, bytes.as_ptr(), bytes.len() as u64) != ic_plugin_api::IC_OK {
                         break;
@@ -1592,6 +1429,7 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
             if let Some(close) = close {
                 close(shell);
             }
+            drop(mount);
         });
 
         Some(ic_platform::terminal::PtySession {
@@ -1602,75 +1440,19 @@ impl crate::rpc::FileSystemRpc for PluginFsRpc {
     }
 
     fn request_file_download(&self, file_path: String, _transfer_id: uuid::Uuid) {
-        let plugin = self.plugin.clone();
-        let source = self.source.clone();
         // Standing inside the mount already: read through the handle it opened
         // rather than opening the whole thing a second time. Fetching one file
         // out of an archive used to read the archive again, and on a server
         // that is the whole of it over the network for the sake of one entry.
-        let standing = self.handle.get();
-        let busy = self.busy.clone();
+        let fs = Self {
+            open: self.open.clone(),
+            ..Self::over(self.plugin.clone(), self.source.clone())
+        };
         spawn(async move {
-            let opened_here = standing.is_null();
-            // Kept until the handle is closed: the plugin reads through it.
-            let mut let_into = std::ptr::null_mut();
-            let mut stood_on = None;
-            let handle = if opened_here {
-                match source {
-                    Source::Nested {
-                        parent,
-                        relative_path,
-                    } => {
-                        let Ok(standing) = crate::host_fs::stage(&parent, &relative_path).await
-                        else {
-                            return;
-                        };
-                        let (handle, source) = open_standing(&plugin, &standing, &parent.fs_id());
-                        let_into = source;
-                        stood_on = Some(standing);
-                        handle
-                    }
-                    Source::Connection {
-                        opens_with, open, ..
-                    } => open(
-                        opens_with.as_ptr(),
-                        opens_with.len() as u64,
-                        plugin.user_data as *mut c_void,
-                    ),
-                }
-            } else {
-                standing
-            };
-            if handle.is_null() {
-                crate::host_fs::HostSource::close(let_into);
+            let read = crate::rpc::FileSystemRpc::read_file(&fs, file_path.clone(), None);
+            let Ok(owned) = read.await else {
                 return;
-            }
-            let wanted = match CString::new(file_path.clone()) {
-                Ok(v) => v,
-                Err(_) => {
-                    if opened_here {
-                        (plugin.close_fn().expect("checked at registration"))(handle);
-                        crate::host_fs::HostSource::close(let_into);
-                    }
-                    return;
-                }
             };
-            let owned = {
-                // The mount may be answering the panel at the same time, and a
-                // plugin holds its handle as one borrow of its own.
-                let _inside = busy.lock();
-                let content =
-                    (plugin.read_fn().expect("checked at registration"))(handle, wanted.as_ptr());
-                content.as_slice().to_vec()
-            };
-            if opened_here {
-                (plugin.close_fn().expect("checked at registration"))(handle);
-                crate::host_fs::HostSource::close(let_into);
-            }
-            drop(stood_on);
-            if owned.is_empty() {
-                return;
-            }
             let leaf = file_path.rsplit('/').next().unwrap_or_default();
             if crate::names::one_component(leaf).is_err() {
                 return;
@@ -2704,6 +2486,14 @@ mod tests {
         ic_plugin_api::IC_ACTION_SHOWN
     }
 
+    fn standing_open(fs: &PluginFsRpc) -> Arc<Mount> {
+        let handle = 1usize as ic_plugin_api::IcFsHandle;
+        let opened = (handle, std::ptr::null_mut());
+        fs.open
+            .get_or_init(|| Mount::over(fs.plugin.clone(), opened, None, false).unwrap())
+            .clone()
+    }
+
     fn filesystem_with_a_toolbar(extension: &str) -> PluginFsRpc {
         STATE_ASKS.with(|n| n.set(0));
         let mut vtable = table();
@@ -2778,13 +2568,12 @@ mod tests {
         assert_eq!(STATE_ASKS.with(|n| n.get()), 0);
 
         // Standing in for an open mount: the handle is what the plugin gave.
-        fs.handle.set(1usize as ic_plugin_api::IcFsHandle);
+        let held = standing_open(&fs);
         assert_eq!(fs.plugin_action_state("go"), ic_plugin_api::IC_ACTION_SHOWN);
         assert_eq!(STATE_ASKS.with(|n| n.get()), 1, "it asked the plugin once");
 
         // Now the plugin is inside a call of its own.
-        let held = fs.busy.clone();
-        let inside = held.lock().expect("the lock");
+        let inside = held.busy.lock().expect("the lock");
         assert_eq!(
             fs.plugin_action_state("go"),
             ic_plugin_api::IC_ACTION_SHOWN,
@@ -2809,9 +2598,8 @@ mod tests {
         use crate::rpc::FileSystemRpc;
         let _lease = lease_registry_for_test();
         let fs = filesystem_with_a_toolbar(".busyprobe2");
-        fs.handle.set(1usize as ic_plugin_api::IcFsHandle);
-        let held = fs.busy.clone();
-        let inside = held.lock().expect("the lock");
+        let held = standing_open(&fs);
+        let inside = held.busy.lock().expect("the lock");
         assert_eq!(
             fs.plugin_action_state("go"),
             ic_plugin_api::IC_ACTION_DEFAULT

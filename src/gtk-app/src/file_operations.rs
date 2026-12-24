@@ -1,13 +1,13 @@
 use adw::prelude::*;
 
 use crate::transfer_plan::EndpointPlan;
-use fm_core::rpc::FileSystemRpc;
+use fm_core::rpc::{FileSystemRpc, RemoteFileEntry};
 use gtk::glib;
 use transfer_core::{
     execute_transfer, execute_transfer_offthread, find_clashes, format_size, into_itself,
-    leave_out_items_onto_themselves, mode_of, move_by_rename, refused_names, scan_items,
-    skip_clashes, skip_refused, top_level_of, Clash, ClashKind, CopyMessage, ErrorAction,
-    ErrorRequest, TransferItem, Unchecked,
+    leave_out_items_onto_themselves, move_by_rename, refused_names, scan_items, skip_clashes,
+    skip_refused, top_level_of, Clash, ClashKind, CopyMessage, ErrorAction, ErrorRequest,
+    TransferItem, Unchecked,
 };
 
 use common::AppError;
@@ -16,8 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct TransferSource {
-    pub items: Vec<(String, bool, u64, Option<u32>)>,
-    pub parent: String,
+    pub chosen: Vec<(String, Vec<RemoteFileEntry>)>,
     pub provider: std::rc::Rc<dyn fm_core::rpc::FileSystemRpc>,
     pub refresh: Option<Rc<panel_router::PanelRouter>>,
     pub on_done: Option<Rc<dyn Fn(&[String])>>,
@@ -27,8 +26,7 @@ pub struct TransferSource {
 impl TransferSource {
     pub fn from_panel(fm: &Rc<panel_router::PanelRouter>) -> Self {
         Self {
-            items: get_selected_items_info(fm),
-            parent: fm.current_path_string(),
+            chosen: vec![(fm.current_path_string(), fm.chosen())],
             provider: fm.provider(),
             refresh: Some(fm.clone()),
             on_done: None,
@@ -77,23 +75,6 @@ fn show_error_dialog(window: &adw::ApplicationWindow, title: &str, message: &str
     dialog.present(Some(window));
 }
 
-fn get_selected_items_info(
-    fm: &Rc<panel_router::PanelRouter>,
-) -> Vec<(String, bool, u64, Option<u32>)> {
-    fm.selected_entries()
-        .into_iter()
-        .filter(|entry| entry.name() != "..")
-        .map(|entry| {
-            (
-                entry.name(),
-                entry.is_dir(),
-                entry.size(),
-                entry.permissions(),
-            )
-        })
-        .collect()
-}
-
 pub fn show_transfer_dialog(
     window: &adw::ApplicationWindow,
     source: TransferSource,
@@ -101,11 +82,11 @@ pub fn show_transfer_dialog(
     is_move: bool,
     dest_override: Option<String>,
 ) {
-    let selected_items = source.items.clone();
+    let chosen = source.chosen.clone();
 
     let action_name = if is_move { "move" } else { "copy" };
 
-    if selected_items.is_empty() {
+    if chosen.iter().all(|(_, entries)| entries.is_empty()) {
         let err_msg = if is_move {
             crate::i18n::tr("fm.no_selection_move")
         } else {
@@ -115,7 +96,7 @@ pub fn show_transfer_dialog(
         return;
     }
 
-    let src_parent = source.parent.clone();
+    let src_parents: Vec<&str> = chosen.iter().map(|(at, _)| at.as_str()).collect();
     let dest_parent = dest_override.unwrap_or_else(|| inactive_fm.current_path_string());
 
     let content_box = gtk::Box::builder()
@@ -168,7 +149,10 @@ pub fn show_transfer_dialog(
     from_vbox.append(&from_label);
 
     let src_path_label = gtk::Label::builder()
-        .label(&format!("<span color='gray'>{}</span>", src_parent))
+        .label(&format!(
+            "<span color='gray'>{}</span>",
+            glib::markup_escape_text(&src_parents.join(", "))
+        ))
         .use_markup(true)
         .halign(gtk::Align::Start)
         .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -242,30 +226,26 @@ pub fn show_transfer_dialog(
     let cancellation_flag_c = cancellation_flag.clone();
 
     let scan_label_c = scan_label.clone();
-    let scan_label_final = scan_label.clone();
     let spinner_c = spinner.clone();
     let dialog_c = dialog.clone();
     let action_name_str = action_name.to_string();
 
     let src_provider = source.provider.clone();
 
-    let scan_future = scan_items(
-        src_provider,
-        selected_items.clone(),
-        src_parent.clone(),
-        move |files, dirs, bytes| {
-            let size_str = format_size(bytes);
-            scan_label_c.set_text(&crate::i18n::trf(
+    let show_scale = {
+        let scan_label = scan_label.clone();
+        move |(files, dirs, bytes): Scale| {
+            scan_label.set_text(&crate::i18n::trf(
                 "fm.scale_status",
                 &[
-                    ("files", &*(files.to_string()).to_string()),
-                    ("dirs", &*(dirs.to_string()).to_string()),
-                    ("size", &*(size_str).to_string()),
+                    ("files", &files.to_string()),
+                    ("dirs", &dirs.to_string()),
+                    ("size", &format_size(bytes)),
                 ],
             ));
-        },
-        cancellation_flag_c.clone(),
-    );
+        }
+    };
+    let scan_future = scan_all(src_provider, chosen, show_scale, cancellation_flag_c);
 
     let items_cell = Rc::new(std::cell::RefCell::new(Vec::new()));
     let items_cell_c = items_cell.clone();
@@ -273,29 +253,18 @@ pub fn show_transfer_dialog(
     gtk::glib::spawn_future_local(async move {
         tokio::select! {
             res = scan_future => {
+                spinner_c.stop();
+                spinner_c.set_visible(false);
                 match res {
                     Ok(scanned_items) => {
-                        spinner_c.stop();
-                        spinner_c.set_visible(false);
-
-                        let mut files = 0;
-                        let mut dirs = 0;
-                        let mut bytes = 0;
-                        for item in &scanned_items {
-                            if item.is_dir {
-                                dirs += 1;
-                            } else {
-                                files += 1;
-                                bytes += item.size;
-                            }
-                        }
-                        let size_str = format_size(bytes);
-                        scan_label_final.set_text(&crate::i18n::trf("fm.scale_status", &[("files", &*(files.to_string()).to_string()), ("dirs", &*(dirs.to_string()).to_string()), ("size", &*(size_str).to_string())]));
-
                         dialog_c.set_response_enabled(&action_name_str, true);
                         *items_cell_c.borrow_mut() = scanned_items;
                     }
-                    Err(_) => {}
+                    Err(why) => {
+                        scan_label_c.set_wrap(true);
+                        scan_label_c.add_css_class("error");
+                        scan_label_c.set_text(&why.to_string());
+                    }
                 }
             }
             _ = cancel_rx => {
@@ -332,6 +301,44 @@ pub fn show_transfer_dialog(
         d.close();
     });
     dialog.present(Some(window));
+}
+
+type Scale = (usize, usize, u64);
+
+fn scale_of(items: &[TransferItem]) -> Scale {
+    let dirs = items.iter().filter(|item| item.is_dir).count();
+    let bytes = items.iter().map(|item| item.size).sum();
+    (items.len() - dirs, dirs, bytes)
+}
+
+async fn scan_all(
+    provider: Rc<dyn FileSystemRpc>,
+    chosen: Vec<(String, Vec<RemoteFileEntry>)>,
+    show: impl Fn(Scale) + Clone + 'static,
+    cancellation_flag: Arc<AtomicBool>,
+) -> Result<Vec<TransferItem>, AppError> {
+    let mut items = Vec::new();
+    for (parent, entries) in chosen {
+        let (files_before, dirs_before, bytes_before) = scale_of(&items);
+        let show = show.clone();
+        let found = scan_items(
+            provider.clone(),
+            entries,
+            parent,
+            move |files, dirs, bytes| {
+                show((
+                    files_before + files,
+                    dirs_before + dirs,
+                    bytes_before + bytes,
+                ))
+            },
+            cancellation_flag.clone(),
+        )
+        .await?;
+        items.extend(found);
+    }
+    show(scale_of(&items));
+    Ok(items)
 }
 
 enum OverwriteDecision {
@@ -1110,12 +1117,12 @@ fn run_transfer_with_progress(
                 if let Ok(req) = error_rx.try_recv() {
                     error_pending.set(true);
                     let err_dialog = adw::AlertDialog::builder()
-                        .heading("Transfer Error")
+                        .heading(&*crate::i18n::tr("fm.transfer_error"))
                         .body(&format!("{}\n\n{}", req.file, req.message))
                         .build();
-                    err_dialog.add_response("abort", "Cancel");
-                    err_dialog.add_response("skip", "Skip");
-                    err_dialog.add_response("retry", "Retry");
+                    err_dialog.add_response("abort", &crate::i18n::tr("fm.cancel"));
+                    err_dialog.add_response("skip", &crate::i18n::tr("fm.clash_skip"));
+                    err_dialog.add_response("retry", &crate::i18n::tr("fm.retry"));
                     err_dialog.set_default_response(Some("retry"));
                     err_dialog.set_response_appearance("retry", adw::ResponseAppearance::Suggested);
 
@@ -1215,7 +1222,7 @@ fn show_progress_dialog(
     is_move: bool,
 ) {
     let src_provider = source.provider.clone();
-    let dest_provider = inactive_fm.provider();
+    let dest_provider = inactive_fm.provider_for(&dest_parent);
     let src_plan = EndpointPlan::of(&src_provider);
     let dest_plan = EndpointPlan::of(&dest_provider);
 
@@ -1255,292 +1262,33 @@ pub fn trigger_external_drop(
     dest_fm: &Rc<panel_router::PanelRouter>,
     source_fm: Option<Rc<panel_router::PanelRouter>>,
 ) {
-    show_external_drop_transfer_dialog(window, src_paths, dest_fm, source_fm);
-}
-
-fn show_external_drop_transfer_dialog(
-    window: &adw::ApplicationWindow,
-    src_paths: Vec<std::path::PathBuf>,
-    dest_fm: &Rc<panel_router::PanelRouter>,
-    source_fm: Option<Rc<panel_router::PanelRouter>>,
-) {
-    let selected_items: Vec<(String, bool, u64, Option<u32>)> = src_paths
-        .iter()
-        .map(|path| {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let meta = std::fs::metadata(path).ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let permissions = meta.as_ref().and_then(mode_of);
-            (name, is_dir, size, permissions)
-        })
-        .collect();
-
-    if selected_items.is_empty() {
+    let mut chosen: Vec<(String, Vec<RemoteFileEntry>)> = Vec::new();
+    for path in &src_paths {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+            continue;
+        };
+        let folder = folder.to_string_lossy().to_string();
+        let entry = RemoteFileEntry {
+            name: name.to_string_lossy().to_string(),
+            is_dir: path.is_dir(),
+            ..Default::default()
+        };
+        match chosen.iter_mut().find(|(at, _)| *at == folder) {
+            Some((_, entries)) => entries.push(entry),
+            None => chosen.push((folder, vec![entry])),
+        }
+    }
+    if chosen.is_empty() {
         return;
     }
-
-    let src_parent = if let Some(first_path) = src_paths.first() {
-        if let Some(parent) = first_path.parent() {
-            parent.to_string_lossy().to_string()
-        } else {
-            "/".to_string()
-        }
-    } else {
-        return;
+    let source = TransferSource {
+        chosen,
+        provider: Rc::new(localfs::local_rpc::LocalFileSystemRpc::new(
+            dest_fm.config(),
+        )),
+        refresh: source_fm,
+        on_done: None,
+        dest_names: std::collections::HashMap::new(),
     };
-
-    let dest_parent = dest_fm.current_path_string();
-
-    let content_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(12)
-        .width_request(450)
-        .build();
-
-    let title_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(10)
-        .halign(gtk::Align::Start)
-        .build();
-
-    let title_icon = gtk::Image::from_resource("/com/icecommander/gtk/copy.svg");
-    title_icon.set_pixel_size(24);
-    title_box.append(&title_icon);
-
-    let title_label = gtk::Label::builder()
-        .label(&format!(
-            "<span weight='bold' size='large'>{}</span>",
-            crate::i18n::tr("fm.copy_files_title")
-        ))
-        .use_markup(true)
-        .halign(gtk::Align::Start)
-        .build();
-    title_box.append(&title_label);
-    content_box.append(&title_box);
-
-    let from_vbox = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .build();
-
-    let from_label = gtk::Label::builder()
-        .label(&format!("<b>{}</b>", crate::i18n::tr("fm.from")))
-        .use_markup(true)
-        .halign(gtk::Align::Start)
-        .build();
-    from_vbox.append(&from_label);
-
-    let src_path_label = gtk::Label::builder()
-        .label(&format!("<span color='gray'>{}</span>", src_parent))
-        .use_markup(true)
-        .halign(gtk::Align::Start)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .build();
-    from_vbox.append(&src_path_label);
-    content_box.append(&from_vbox);
-
-    let to_vbox = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(4)
-        .build();
-
-    let to_label = gtk::Label::builder()
-        .label(&format!("<b>{}</b>", crate::i18n::tr("fm.to")))
-        .use_markup(true)
-        .halign(gtk::Align::Start)
-        .build();
-    to_vbox.append(&to_label);
-
-    let entry = gtk::Entry::builder()
-        .text(&dest_parent)
-        .activates_default(true)
-        .build();
-    to_vbox.append(&entry);
-    content_box.append(&to_vbox);
-
-    let separator = gtk::Separator::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .build();
-    content_box.append(&separator);
-
-    let scan_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(8)
-        .build();
-
-    let scan_label = gtk::Label::builder()
-        .label(&*crate::i18n::tr("fm.scanning_items"))
-        .halign(gtk::Align::Start)
-        .hexpand(true)
-        .build();
-    scan_box.append(&scan_label);
-
-    let spinner = gtk::Spinner::new();
-    spinner.start();
-    scan_box.append(&spinner);
-    content_box.append(&scan_box);
-
-    let dialog = adw::AlertDialog::builder()
-        .extra_child(&content_box)
-        .build();
-
-    dialog.add_response("cancel", &*crate::i18n::tr("fm.cancel"));
-    dialog.add_response("copy", &*crate::i18n::tr("fm.action_copy"));
-    dialog.set_default_response(Some("copy"));
-    dialog.set_response_appearance("copy", adw::ResponseAppearance::Suggested);
-    dialog.set_response_enabled("copy", false);
-
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let cancel_tx_cell = Rc::new(std::cell::RefCell::new(Some(cancel_tx)));
-    let cancel_tx_cell_c = cancel_tx_cell.clone();
-
-    let cancellation_flag = Arc::new(AtomicBool::new(false));
-    let cancellation_flag_c = cancellation_flag.clone();
-
-    let scan_label_c = scan_label.clone();
-    let scan_label_final = scan_label.clone();
-    let spinner_c = spinner.clone();
-    let dialog_c = dialog.clone();
-
-    let src_provider = std::rc::Rc::new(localfs::local_rpc::LocalFileSystemRpc::new(
-        dest_fm.config(),
-    ));
-
-    let scan_future = scan_items(
-        src_provider,
-        selected_items.clone(),
-        src_parent.clone(),
-        move |files, dirs, bytes| {
-            let size_str = format_size(bytes);
-            scan_label_c.set_text(&crate::i18n::trf(
-                "fm.scale_status",
-                &[
-                    ("files", &*(files.to_string()).to_string()),
-                    ("dirs", &*(dirs.to_string()).to_string()),
-                    ("size", &*(size_str).to_string()),
-                ],
-            ));
-        },
-        cancellation_flag_c.clone(),
-    );
-
-    let items_cell = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let items_cell_c = items_cell.clone();
-
-    gtk::glib::spawn_future_local(async move {
-        tokio::select! {
-            res = scan_future => {
-                match res {
-                    Ok(scanned_items) => {
-                        spinner_c.stop();
-                        spinner_c.set_visible(false);
-
-                        let mut files = 0;
-                        let mut dirs = 0;
-                        let mut bytes = 0;
-                        for item in &scanned_items {
-                            if item.is_dir {
-                                dirs += 1;
-                            } else {
-                                files += 1;
-                                bytes += item.size;
-                            }
-                        }
-                        let size_str = format_size(bytes);
-                        scan_label_final.set_text(&crate::i18n::trf("fm.scale_status", &[("files", &*(files.to_string()).to_string()), ("dirs", &*(dirs.to_string()).to_string()), ("size", &*(size_str).to_string())]));
-
-                        dialog_c.set_response_enabled("copy", true);
-                        *items_cell_c.borrow_mut() = scanned_items;
-                    }
-                    Err(_) => {}
-                }
-            }
-            _ = cancel_rx => {
-            }
-        }
-    });
-
-    let dest_fm_c = dest_fm.clone();
-    let source_fm_c = source_fm.clone();
-    let window_c = window.clone();
-    let cancellation_flag_response = cancellation_flag.clone();
-    let items_cell_response = items_cell.clone();
-
-    dialog.connect_response(None, move |d, response| {
-        if let Some(tx) = cancel_tx_cell_c.borrow_mut().take() {
-            let _ = tx.send(());
-        }
-        if response == "copy" {
-            let dest_path_str = entry.text().to_string();
-            let items = items_cell_response.borrow().clone();
-            if !dest_path_str.is_empty() && !items.is_empty() {
-                show_external_drop_progress_dialog(
-                    &window_c,
-                    dest_fm_c.clone(),
-                    source_fm_c.clone(),
-                    items,
-                    src_parent.clone(),
-                    dest_path_str,
-                    selected_items.clone(),
-                );
-            }
-        } else {
-            cancellation_flag_response.store(true, Ordering::Relaxed);
-        }
-        d.close();
-    });
-    dialog.present(Some(window));
-}
-
-fn show_external_drop_progress_dialog(
-    window: &adw::ApplicationWindow,
-    dest_fm: Rc<panel_router::PanelRouter>,
-    source_fm: Option<Rc<panel_router::PanelRouter>>,
-    items: Vec<TransferItem>,
-    _src_parent: String,
-    dest_parent: String,
-    _selected_items_info: Vec<(String, bool, u64, Option<u32>)>,
-) {
-    let src_provider: Rc<dyn FileSystemRpc> = std::rc::Rc::new(
-        localfs::local_rpc::LocalFileSystemRpc::new(dest_fm.config()),
-    );
-    let dest_provider = dest_fm.provider();
-    let src_plan = EndpointPlan::of(&src_provider);
-    let dest_plan = EndpointPlan::of(&dest_provider);
-
-    let remaining_items = items;
-
-    if remaining_items.is_empty() {
-        dest_fm.refresh_spawned();
-        if let Some(ref sfm) = source_fm {
-            sfm.refresh_spawned();
-        }
-        return;
-    }
-
-    run_transfer_with_progress(
-        window,
-        Side {
-            provider: src_provider,
-            plan: src_plan,
-        },
-        Side {
-            provider: dest_provider,
-            plan: dest_plan,
-        },
-        remaining_items,
-        dest_parent,
-        false,
-        move |_| {
-            dest_fm.refresh_spawned();
-            if let Some(ref sfm) = source_fm {
-                sfm.refresh_spawned();
-            }
-        },
-    );
+    show_transfer_dialog(window, source, dest_fm, false, None);
 }

@@ -168,6 +168,7 @@
   "fm.refused_body": "Tieto názvy sa tu nedajú zapísať: %{count}. Preskočené položky zostanú na mieste aj so všetkým, čo obsahujú.",
   "fm.refused_skip": "Preskočiť ich",
   "fm.refused_title": "Názvy, ktoré tento systém nepovoľuje",
+  "fm.retry": "Skúsiť znova",
   "fm.scale_status": "Rozsah: %{files} súborov, %{dirs} priečinkov (%{size})",
   "fm.scanning_items": "Skenovanie vybraných položiek... (výpočet veľkosti)",
   "fm.starting_transfer": "Spúšťanie prenosu...",

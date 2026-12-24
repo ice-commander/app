@@ -186,17 +186,6 @@ fn carry_stored(incoming: &mut ApiConnection, stored: &ApiConnection) {
     restore(incoming, &fresh);
 }
 
-fn with_refused(failed: ApiResult<()>, refused: Vec<String>) -> ApiResult<()> {
-    if refused.is_empty() {
-        return failed;
-    }
-    let refused = refused.join("\n");
-    Err(match failed {
-        Ok(()) => refused,
-        Err(why) => format!("{why}\n{refused}"),
-    })
-}
-
 impl ConsoleBackend {
     fn core(&self, side: PanelSide) -> &Rc<RouterState> {
         match side {
@@ -212,6 +201,28 @@ impl ConsoleBackend {
 
     fn display_path(&self, side: PanelSide) -> String {
         self.core(side).path.borrow().absolute_path()
+    }
+
+    async fn carry(
+        &self,
+        src: PanelSide,
+        dst: PanelSide,
+        paths: Vec<String>,
+        is_move: bool,
+    ) -> ApiResult<()> {
+        let result = panel_server::carry_out(
+            self.provider(src),
+            self.provider(dst),
+            paths,
+            self.display_path(dst),
+            is_move,
+        )
+        .await;
+        let _ = self.core(dst).refresh().await;
+        if is_move {
+            let _ = self.core(src).refresh().await;
+        }
+        result
     }
 
     fn showing(&self, instance: u64) -> ApiResult<String> {
@@ -254,15 +265,9 @@ impl ConsoleBackend {
         let Some(provider) = ic_plugin_host::mount_connection(&kind, &settings) else {
             return Err(format!("no plugin serves {kind} connections"));
         };
-        core.set_active_provider(provider.clone(), String::new());
+        let opening = connection_form::opening_path_in(&kind, &settings).unwrap_or_default();
+        core.stand_in(&opening, provider);
         core.showing_selector.set(false);
-        if let Some(rp) =
-            connection_form::opening_path_in(&kind, &settings).filter(|p| !p.is_empty() && p != "/")
-        {
-            let segs = panel_core::parse_path_to_segments(&rp);
-            let levels = panel_core::nav::build_levels(&segs, provider.clone());
-            *core.path.borrow_mut() = panel_core::nav::NavPath::from_levels(levels, provider);
-        }
         core.list_active().await.map_err(|e| e.to_string())
     }
 }
@@ -341,35 +346,7 @@ impl PanelBackend for ConsoleBackend {
         result
     }
     async fn copy(&self, src: PanelSide, dst: PanelSide, paths: Vec<String>) -> ApiResult<()> {
-        let src_provider = self.provider(src);
-        let dst_provider = self.provider(dst);
-        let dst_path = self.display_path(dst);
-        let mut failed = Ok(());
-        let mut refused = Vec::new();
-        for src_path in paths {
-            let file_name = src_path
-                .rsplitn(2, '/')
-                .next()
-                .unwrap_or(&src_path)
-                .to_string();
-            if let (true, Err(why)) = (
-                dst_provider.is_local(),
-                fm_core::names::one_component(&file_name),
-            ) {
-                refused.push(format!("{src_path}: {why}"));
-                continue;
-            }
-            let dst_file = format!("{}/{}", dst_path.trim_end_matches('/'), file_name);
-            let copied = match src_provider.read_file(src_path.clone(), None).await {
-                Ok(data) => dst_provider.write_file(dst_file, data, None, None).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = copied {
-                failed = Err(format!("{src_path}: {e}"));
-            }
-        }
-        let _ = self.core(dst).refresh().await;
-        with_refused(failed, refused)
+        self.carry(src, dst, paths, false).await
     }
     async fn move_entries(
         &self,
@@ -377,39 +354,7 @@ impl PanelBackend for ConsoleBackend {
         dst: PanelSide,
         paths: Vec<String>,
     ) -> ApiResult<()> {
-        let src_provider = self.provider(src);
-        let dst_provider = self.provider(dst);
-        let dst_path = self.display_path(dst);
-        let mut failed = Ok(());
-        let mut refused = Vec::new();
-        for src_path in paths {
-            let file_name = src_path
-                .rsplitn(2, '/')
-                .next()
-                .unwrap_or(&src_path)
-                .to_string();
-            if let (true, Err(why)) = (
-                dst_provider.is_local(),
-                fm_core::names::one_component(&file_name),
-            ) {
-                refused.push(format!("{src_path}: {why}"));
-                continue;
-            }
-            let dst_file = format!("{}/{}", dst_path.trim_end_matches('/'), file_name);
-            let moved = match src_provider.read_file(src_path.clone(), None).await {
-                Ok(data) => match dst_provider.write_file(dst_file, data, None, None).await {
-                    Ok(()) => src_provider.delete_entries(vec![src_path.clone()]).await,
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            };
-            if let Err(e) = moved {
-                failed = Err(format!("{src_path}: {e}"));
-            }
-        }
-        let _ = self.core(dst).refresh().await;
-        let _ = self.core(src).refresh().await;
-        with_refused(failed, refused)
+        self.carry(src, dst, paths, true).await
     }
     async fn read_file(&self, side: PanelSide, path: String) -> ApiResult<ApiFileContent> {
         let provider = self.provider(side);
@@ -573,10 +518,7 @@ impl PanelBackend for ConsoleBackend {
             p if p.starts_with('/') => p.to_string(),
             other => return Err(format!("unknown source key: {other}")),
         };
-        let base = core.local_provider.clone();
-        let segs = panel_core::parse_path_to_segments(&path);
-        let levels = panel_core::nav::build_levels(&segs, base.clone());
-        *core.path.borrow_mut() = panel_core::nav::NavPath::from_levels(levels, base);
+        core.stand_in(&path, core.local_provider.clone());
         core.showing_selector.set(false);
         core.list_active().await.map_err(|e| e.to_string())
     }
@@ -1092,7 +1034,7 @@ async fn main() {
         port,
         true,
         "127.0.0.1".to_string(),
-        tx.clone(),
+        tx,
         ws_sessions.clone(),
         term_out_left.clone(),
         term_out_right.clone(),

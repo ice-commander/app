@@ -168,6 +168,7 @@
   "fm.refused_body": "Estos nombres no se pueden escribir aquí: %{count}. Lo omitido se queda donde está, con todo su contenido.",
   "fm.refused_skip": "Omitirlos",
   "fm.refused_title": "Nombres no permitidos en este sistema",
+  "fm.retry": "Reintentar",
   "fm.scale_status": "Escala: %{files} archivos, %{dirs} carpetas (%{size})",
   "fm.scanning_items": "Escaneando elementos seleccionados... (calculando tamaño)",
   "fm.starting_transfer": "Iniciando transferencia...",

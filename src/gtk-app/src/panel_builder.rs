@@ -1211,11 +1211,8 @@ fn build_tab(
                                 ));
                             match archive_fs.list_dir("/".to_string()).await {
                                 Ok(entries) => {
-                                    let items: Vec<(String, bool, u64, Option<u32>)> = entries
-                                        .iter()
-                                        .filter(|e| e.name != "..")
-                                        .map(|e| (e.name.clone(), e.is_dir, e.size, e.permissions))
-                                        .collect();
+                                    let items: Vec<_> =
+                                        entries.into_iter().filter(|e| e.name != "..").collect();
                                     if let Some(win) = router.window().and_then(|w| {
                                         use gtk::prelude::Cast;
                                         w.downcast::<adw::ApplicationWindow>().ok()
@@ -1223,8 +1220,7 @@ fn build_tab(
                                         crate::file_operations::show_transfer_dialog(
                                             &win,
                                             crate::file_operations::TransferSource {
-                                                items,
-                                                parent: "/".to_string(),
+                                                chosen: vec![("/".to_string(), items)],
                                                 provider: archive_fs,
                                                 refresh: Some(router.clone()),
                                                 on_done: None,

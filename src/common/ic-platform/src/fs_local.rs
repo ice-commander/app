@@ -1,7 +1,6 @@
-use ic_model::EntryInfo;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::io::AsyncReadExt;
 
 pub fn sanitize_windows_path(path: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -12,17 +11,6 @@ pub fn sanitize_windows_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
-}
-
-pub fn resolve_and_sandbox_path(base_path: &Path, user_path: &str) -> Option<PathBuf> {
-    let rel_path = user_path.trim_start_matches('/');
-    for component in Path::new(rel_path).components() {
-        match component {
-            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    Some(base_path.join(rel_path))
 }
 
 pub type DirWithDate = (String, String);
@@ -77,41 +65,62 @@ pub fn list_local_directory(target_dir: &Path) -> std::io::Result<DirectoryListi
     Ok((directories, files))
 }
 
-pub fn get_local_metadata(target_entry: &Path) -> Option<EntryInfo> {
-    let safe_target = sanitize_windows_path(target_entry);
-    if let Ok(meta) = std::fs::metadata(&safe_target) {
-        let name = safe_target
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let entry_type = if meta.is_dir() { "Directory" } else { "File" };
-        Some(EntryInfo {
-            name,
-            entry_type: entry_type.to_string(),
-            size: meta.len(),
-        })
-    } else {
-        None
+fn refuse_all_but_files(meta: std::fs::Metadata) -> std::io::Result<()> {
+    if meta.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(())
+}
+
+pub fn open_file(path: &Path) -> std::io::Result<File> {
+    refuse_all_but_files(std::fs::metadata(path)?)?;
+    File::open(path)
+}
+
+pub fn create_file(path: &Path) -> std::io::Result<File> {
+    if let Ok(there) = std::fs::metadata(path) {
+        refuse_all_but_files(there)?;
+    }
+    File::create(path)
+}
+
+#[cfg(unix)]
+pub fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn close(fd: c_int) -> c_int;
+    }
+    // SAFETY: the descriptor has just been given up by its only owner.
+    if unsafe { close(file.into_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    match std::io::Error::last_os_error() {
+        why if why.kind() == std::io::ErrorKind::Interrupted => Ok(()),
+        why => Err(why),
     }
 }
 
-pub async fn create_local_directory(target_dir: &Path) -> Result<(), String> {
-    let safe_target = sanitize_windows_path(target_dir);
-    tokio::fs::create_dir(&safe_target)
-        .await
-        .map_err(|e| e.to_string())
+#[cfg(not(unix))]
+pub fn close_file(file: File) -> std::io::Result<()> {
+    drop(file);
+    Ok(())
 }
 
-pub async fn delete_local_entry(target_entry: &Path) -> Result<(), String> {
-    let safe_target = sanitize_windows_path(target_entry);
-    if safe_target.is_dir() {
-        tokio::fs::remove_dir_all(&safe_target).await
-    } else {
-        tokio::fs::remove_file(&safe_target).await
+#[cfg(unix)]
+pub fn set_mode(path: &Path, mode: Option<u32>) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(mode) = mode {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
-    .map_err(|e| e.to_string())
 }
+
+#[cfg(not(unix))]
+pub fn set_mode(_path: &Path, _mode: Option<u32>) {}
 
 pub async fn rename_local_entry(target_entry: &Path, new_entry: &Path) -> Result<(), String> {
     let safe_target = sanitize_windows_path(target_entry);
@@ -122,107 +131,6 @@ pub async fn rename_local_entry(target_entry: &Path, new_entry: &Path) -> Result
     }
     tokio::fs::rename(&safe_target, &safe_new)
         .await
-        .map_err(|e| e.to_string())
-}
-
-pub async fn duplicate_local_entry(source: &Path, dest: &Path) -> Result<(), String> {
-    let safe_source = sanitize_windows_path(source);
-    let safe_dest = sanitize_windows_path(dest);
-
-    if !safe_source.is_dir() {
-        return tokio::fs::copy(&safe_source, &safe_dest)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-    }
-
-    tokio::task::spawn_blocking(move || {
-        fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-            std::fs::create_dir_all(dst)?;
-            for entry in std::fs::read_dir(src)? {
-                let entry = entry?;
-                let target = dst.join(entry.file_name());
-                if entry.file_type()?.is_dir() {
-                    copy_tree(&entry.path(), &target)?;
-                } else {
-                    std::fs::copy(entry.path(), &target)?;
-                }
-            }
-            Ok(())
-        }
-        copy_tree(&safe_source, &safe_dest)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
-}
-
-pub async fn start_local_download(
-    target_file: PathBuf,
-    tx: tokio_mpsc::Sender<Result<Vec<u8>, String>>,
-) -> Result<u64, String> {
-    let safe_target = sanitize_windows_path(&target_file);
-    match tokio::fs::File::open(&safe_target).await {
-        Ok(mut file) => {
-            let total_size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-            tokio::spawn(async move {
-                let mut buffer = vec![0u8; 16 * 1024];
-                loop {
-                    match file.read(&mut buffer).await {
-                        Ok(0) => {
-                            let _ = tx.send(Ok(Vec::new())).await; // EOF signal
-                            break;
-                        }
-                        Ok(n) => {
-                            if tx.send(Ok(buffer[..n].to_vec())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string())).await;
-                            break;
-                        }
-                    }
-                }
-            });
-            Ok(total_size)
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-pub async fn start_local_upload(
-    target_file: PathBuf,
-    mut rx: tokio_mpsc::Receiver<(u64, Vec<u8>)>,
-) -> Result<(), String> {
-    let safe_target = sanitize_windows_path(&target_file);
-    let file_res = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&safe_target)
-        .await;
-
-    match file_res {
-        Ok(mut file) => {
-            tokio::spawn(async move {
-                use tokio::io::AsyncSeekExt;
-                while let Some((offset, data)) = rx.recv().await {
-                    let _ = file.seek(std::io::SeekFrom::Start(offset)).await;
-                    let _ = file.write_all(&data).await;
-                }
-            });
-            Ok(())
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-pub async fn create_local_file(target_path: &Path) -> Result<(), String> {
-    let safe_target = sanitize_windows_path(target_path);
-    tokio::fs::File::create(&safe_target)
-        .await
-        .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
@@ -325,55 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_normal_path_resolves() {
-        let base = Path::new("/base");
-        let result = resolve_and_sandbox_path(base, "sub/dir/file.txt");
-        assert_eq!(result, Some(PathBuf::from("/base/sub/dir/file.txt")));
-    }
-
-    #[test]
-    fn sandbox_strips_leading_slash_from_user_path() {
-        let base = Path::new("/base");
-        let result = resolve_and_sandbox_path(base, "/sub/file.txt");
-        assert_eq!(result, Some(PathBuf::from("/base/sub/file.txt")));
-    }
-
-    #[test]
-    fn sandbox_blocks_parent_dir_traversal() {
-        let base = Path::new("/base");
-        assert!(resolve_and_sandbox_path(base, "../etc/passwd").is_none());
-    }
-
-    #[test]
-    fn sandbox_blocks_nested_traversal() {
-        let base = Path::new("/base");
-        assert!(resolve_and_sandbox_path(base, "sub/../../etc/passwd").is_none());
-    }
-
-    #[test]
-    fn sandbox_empty_path_returns_base() {
-        let base = Path::new("/base");
-        let result = resolve_and_sandbox_path(base, "");
-        assert_eq!(result, Some(PathBuf::from("/base")));
-    }
-
-    #[test]
-    fn sandbox_allows_explicit_current_dir() {
-        let base = Path::new("/base");
-        let result = resolve_and_sandbox_path(base, "./sub/file.txt");
-        assert_eq!(result, Some(PathBuf::from("/base/./sub/file.txt")));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn sandbox_blocks_drive_prefix_and_root() {
-        let base = Path::new("C:\\base");
-        assert!(resolve_and_sandbox_path(base, "C:\\Windows\\System32").is_none());
-        assert!(resolve_and_sandbox_path(base, "\\\\server\\share").is_none());
-        assert!(resolve_and_sandbox_path(base, "\\Windows").is_none());
-    }
-
-    #[test]
     fn list_empty_dir_returns_empty() {
         let dir = tempdir().unwrap();
         let (dirs, files) = list_local_directory(dir.path()).unwrap();
@@ -405,76 +264,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn metadata_of_file() {
-        let dir = tempdir().unwrap();
-        let file_path = dir.path().join("test.txt");
-        fs::write(&file_path, b"hello").unwrap();
-
-        let info = get_local_metadata(&file_path).unwrap();
-        assert_eq!(info.name, "test.txt");
-        assert_eq!(info.entry_type, "File");
-        assert_eq!(info.size, 5);
-    }
-
-    #[test]
-    fn metadata_of_directory() {
-        let dir = tempdir().unwrap();
-        let sub = dir.path().join("mydir");
-        fs::create_dir(&sub).unwrap();
-
-        let info = get_local_metadata(&sub).unwrap();
-        assert_eq!(info.name, "mydir");
-        assert_eq!(info.entry_type, "Directory");
-    }
-
-    #[test]
-    fn metadata_of_missing_entry_is_none() {
-        let info = get_local_metadata(Path::new("/no/such/file.txt"));
-        assert!(info.is_none());
-    }
-
-    #[tokio::test]
-    async fn create_directory_succeeds() {
-        let dir = tempdir().unwrap();
-        let new_dir = dir.path().join("new_folder");
-        assert!(create_local_directory(&new_dir).await.is_ok());
-        assert!(new_dir.is_dir());
-    }
-
-    #[tokio::test]
-    async fn create_directory_fails_if_parent_missing() {
-        let result = create_local_directory(Path::new("/tmp/nonexistent_xyz/sub")).await;
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn delete_file_succeeds() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("to_delete.txt");
-        fs::write(&file, b"bye").unwrap();
-
-        assert!(delete_local_entry(&file).await.is_ok());
-        assert!(!file.exists());
-    }
-
-    #[tokio::test]
-    async fn delete_directory_recursively() {
-        let dir = tempdir().unwrap();
-        let sub = dir.path().join("subdir");
-        fs::create_dir(&sub).unwrap();
-        fs::write(sub.join("inner.txt"), b"x").unwrap();
-
-        assert!(delete_local_entry(&sub).await.is_ok());
-        assert!(!sub.exists());
-    }
-
-    #[tokio::test]
-    async fn delete_nonexistent_entry_returns_error() {
-        let result = delete_local_entry(Path::new("/no/such/file_xyz.txt")).await;
-        assert!(result.is_err());
-    }
-
     #[tokio::test]
     async fn rename_file_succeeds() {
         let dir = tempdir().unwrap();
@@ -499,16 +288,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_local_file_creates_empty_file() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("empty.txt");
-
-        assert!(create_local_file(&file).await.is_ok());
-        assert!(file.exists());
-        assert_eq!(fs::read(&file).unwrap().len(), 0);
-    }
-
-    #[tokio::test]
     async fn write_chunk_at_offset_zero() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("chunk.bin");
@@ -529,26 +308,6 @@ mod tests {
         assert_eq!(&content[5..10], b"world");
     }
 
-    #[tokio::test]
-    async fn start_local_download_streams_file() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("data.bin");
-        fs::write(&file, b"hello world").unwrap();
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let size = start_local_download(file, tx).await.unwrap();
-        assert_eq!(size, 11);
-
-        let mut received = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            let data = chunk.unwrap();
-            if data.is_empty() {
-                break;
-            } // EOF sentinel
-            received.extend_from_slice(&data);
-        }
-        assert_eq!(received, b"hello world");
-    }
     #[tokio::test]
     async fn write_chunk_then_read_chunk_roundtrip() {
         let dir = tempdir().unwrap();

@@ -81,15 +81,6 @@ impl fm_core::rpc::FileSystemRpc for DrivesRootRpc {
 
     fn request_file_download(&self, _file_path: String, _transfer_id: uuid::Uuid) {}
 
-    fn trigger_file_upload(
-        &self,
-        _target_path: String,
-        _file_name: String,
-        _local_file_path: std::path::PathBuf,
-        _transfer_id: uuid::Uuid,
-    ) {
-    }
-
     fn get_icon(&self, _path: &str) -> String {
         "/com/icecommander/gtk/home.svg".to_string()
     }

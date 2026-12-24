@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 common = { workspace = true }
 fm-core = { workspace = true }
+ic-platform = { workspace = true }
 tokio = { workspace = true }
 async-trait = "0.1"
 

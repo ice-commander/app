@@ -53,25 +53,8 @@ fn restore_terminal(terminal: &mut Tui) -> io::Result<()> {
     terminal.show_cursor()
 }
 
-fn set_start_path(core: &RouterState, path: &str) {
-    if path == "/" || path.is_empty() {
-        return;
-    }
-    let base = core.local_provider.clone();
-    let segs = panel_core::parse_path_to_segments(path);
-    let levels = panel_core::nav::build_levels(&segs, base.clone());
-    *core.path.borrow_mut() = panel_core::nav::NavPath::from_levels(levels, base);
-}
-
 pub(crate) fn goto_local(core: &RouterState, path: &str) {
-    let base = core.local_provider.clone();
-    if path == "/" || path.is_empty() {
-        core.set_active_provider(base, "/".to_string());
-    } else {
-        let segs = panel_core::parse_path_to_segments(path);
-        let levels = panel_core::nav::build_levels(&segs, base.clone());
-        *core.path.borrow_mut() = panel_core::nav::NavPath::from_levels(levels, base);
-    }
+    core.stand_in(path, core.local_provider.clone());
 }
 
 async fn run() -> io::Result<()> {
@@ -102,8 +85,8 @@ async fn run() -> io::Result<()> {
         .unwrap_or_else(|_| "/".to_string());
     let left = make_core();
     let right = make_core();
-    set_start_path(&left, &cwd);
-    set_start_path(&right, &cwd);
+    goto_local(&left, &cwd);
+    goto_local(&right, &cwd);
     let _ = left.list_active().await;
     let _ = right.list_active().await;
 
@@ -120,6 +103,7 @@ async fn run() -> io::Result<()> {
         plugin_actions: ic_plugin_host::fs_actions(),
         picked: Rc::new(std::cell::RefCell::new(Vec::new())),
         overlay: overlay::Overlay::None,
+        job: None,
         should_quit: false,
     };
     app.watch_selection();
@@ -141,6 +125,7 @@ enum Wake {
     Click(u16, u16),
     Term(usize, Option<Vec<u8>>),
     Plugin(ic_plugin_host::Wanted),
+    Finished(fileops::Finished),
     Tick,
     Redraw,
     Quit,
@@ -168,6 +153,7 @@ async fn event_loop(
             .unwrap_or_else(|| tokio::time::Instant::now() + IDLE);
         let wake = {
             let [left, right] = &mut app.terms;
+            let job = &mut app.job;
             tokio::select! {
                 maybe = events.next() => match maybe {
                     Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => Wake::Key(k),
@@ -185,6 +171,12 @@ async fn event_loop(
                     Some(wanted) => Wake::Plugin(wanted),
                     None => Wake::Redraw,
                 },
+                finished = async {
+                    match job.as_mut() {
+                        Some(job) => job.await,
+                        None => std::future::pending().await,
+                    }
+                } => Wake::Finished(finished),
                 _ = tokio::time::sleep_until(deadline) => Wake::Tick,
             }
         };
@@ -208,6 +200,10 @@ async fn event_loop(
                 }
             }
             Wake::Plugin(wanted) => app.on_plugin_request(wanted).await,
+            Wake::Finished(finished) => {
+                app.job = None;
+                app.on_finished(finished).await;
+            }
             Wake::Tick => app.on_timer(),
             Wake::Redraw => {}
             Wake::Quit => break,

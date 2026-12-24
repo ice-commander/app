@@ -1,4 +1,3 @@
-use fm_core::rpc::FileSystemRpc as RouterRpc;
 use gtk::glib;
 
 pub use panel_server::*;
@@ -206,30 +205,24 @@ impl PanelBackend for GtkBackend {
 
     async fn delete(&self, side: PanelSide, paths: Vec<String>) -> ApiResult<()> {
         let router = self.router(side);
-        let provider = router.provider();
-        if provider.delete_entries(paths).await.is_ok() {
-            let _ = router.refresh().await;
-        }
-        Ok(())
+        let result = router.provider().delete_entries(paths).await;
+        let _ = router.refresh().await;
+        result.map_err(|e| e.to_string())
     }
     async fn mkdir(&self, side: PanelSide, name: String) -> ApiResult<()> {
         let router = self.router(side);
-        let provider = router.provider();
         let parent = router.current_path_string();
-        if provider.create_directory(parent, name, None).await.is_ok() {
-            let _ = router.refresh().await;
-        }
-        Ok(())
+        let result = router.provider().create_directory(parent, name, None).await;
+        let _ = router.refresh().await;
+        result.map_err(|e| e.to_string())
     }
     async fn rename(&self, side: PanelSide, old_path: String, new_name: String) -> ApiResult<()> {
         let router = self.router(side);
-        let provider = router.provider();
         let parent = old_path.rsplitn(2, '/').nth(1).unwrap_or("").to_string();
         let new_path = format!("{}/{}", parent.trim_end_matches('/'), new_name);
-        if provider.rename_entry(old_path, new_path).await.is_ok() {
-            let _ = router.refresh().await;
-        }
-        Ok(())
+        let result = router.provider().rename_entry(old_path, new_path).await;
+        let _ = router.refresh().await;
+        result.map_err(|e| e.to_string())
     }
     async fn copy(&self, src: PanelSide, dst: PanelSide, paths: Vec<String>) -> ApiResult<()> {
         self.transfer_paths(src, dst, paths, false).await
@@ -824,69 +817,6 @@ fn extra_toplevel_windows(main_win: Option<gtk::Window>) -> Vec<gtk::Window> {
     out
 }
 
-async fn transfer_one(
-    src_provider: &std::rc::Rc<dyn RouterRpc>,
-    dst_provider: &std::rc::Rc<dyn RouterRpc>,
-    src_path: String,
-    dst_file: String,
-    is_move: bool,
-) -> u64 {
-    match src_provider.read_file(src_path.clone(), None).await {
-        Ok(data) => {
-            let len = data.len() as u64;
-            if dst_provider
-                .write_file(dst_file, data, None, None)
-                .await
-                .is_ok()
-                && is_move
-            {
-                let _ = src_provider.delete_entries(vec![src_path]).await;
-            }
-            len
-        }
-        Err(_) => 0,
-    }
-}
-
-async fn transfer_batch(
-    src_provider: std::rc::Rc<dyn RouterRpc>,
-    dst_provider: std::rc::Rc<dyn RouterRpc>,
-    paths: Vec<String>,
-    dst_path: String,
-    is_move: bool,
-    op: OpGuard,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Vec<String> {
-    let (mut done_files, mut done_bytes) = (0usize, 0u64);
-    let mut refused = Vec::new();
-    for src_path in paths {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let file_name = src_path
-            .rsplitn(2, '/')
-            .next()
-            .unwrap_or(&src_path)
-            .to_string();
-        op.update(&file_name, done_bytes, done_files);
-        if let (true, Err(why)) = (
-            dst_provider.is_local(),
-            fm_core::names::one_component(&file_name),
-        ) {
-            ic_logging::warn!("{src_path}: {why}");
-            refused.push(format!("{src_path}: {why}"));
-            done_files += 1;
-            continue;
-        }
-        let dst_file = format!("{}/{}", dst_path.trim_end_matches('/'), file_name);
-        done_bytes += transfer_one(&src_provider, &dst_provider, src_path, dst_file, is_move).await;
-        done_files += 1;
-        op.update(&file_name, done_bytes, done_files);
-    }
-    drop(op);
-    refused
-}
-
 impl GtkBackend {
     async fn transfer_paths(
         &self,
@@ -898,66 +828,40 @@ impl GtkBackend {
         let src_router = self.router(src);
         let dst_router = self.router(dst);
         let dst_path = dst_router.current_path_string();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let op = ops_begin(
-            if is_move { "move" } else { "copy" },
-            0,
-            paths.len(),
-            cancel.clone(),
-        );
-
         let src_provider = src_router.provider();
         let dst_provider = dst_router.provider();
         let plans = crate::transfer_plan::EndpointPlan::of(&src_provider)
             .zip(crate::transfer_plan::EndpointPlan::of(&dst_provider));
 
-        let refused = match plans {
+        let result = match plans {
             Some((src_plan, dst_plan)) => {
                 let (src_factory, dst_factory) = (src_plan.into_factory(), dst_plan.into_factory());
-                let handle = tokio::task::spawn_blocking(move || {
-                    let rt = match tokio::runtime::Builder::new_current_thread()
+                tokio::task::spawn_blocking(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(_) => return Vec::new(),
-                    };
-                    let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, async move {
-                        transfer_batch(
+                        .map_err(|e| format!("transfer runtime: {e}"))?;
+                    tokio::task::LocalSet::new().block_on(&rt, async move {
+                        panel_server::carry_out(
                             src_factory(),
                             dst_factory(),
                             paths,
                             dst_path,
                             is_move,
-                            op,
-                            cancel,
                         )
                         .await
                     })
-                });
-                handle.await.unwrap_or_default()
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("transfer task: {e}")))
             }
             None => {
-                transfer_batch(
-                    src_provider,
-                    dst_provider,
-                    paths,
-                    dst_path,
-                    is_move,
-                    op,
-                    cancel,
-                )
-                .await
+                panel_server::carry_out(src_provider, dst_provider, paths, dst_path, is_move).await
             }
         };
 
         let _ = dst_router.refresh().await;
         let _ = src_router.refresh().await;
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(refused.join("\n"))
-        }
+        result
     }
 }

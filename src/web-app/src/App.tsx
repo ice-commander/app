@@ -287,13 +287,22 @@ export default function App({ captureKeys = true, embedded = false }: AppOptions
   }, [showViewer, refreshSettings])
 
   // ── file operations ─────────────────────────────────────────────────────────
+  const orNotice = useCallback(async (work: Promise<void>, title?: string) => {
+    try {
+      await work
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e)
+      void (title === undefined ? dialogs.notice(why) : dialogs.notice(title, why))
+    }
+  }, [dialogs])
+
   const handleNewFolder = useCallback(async () => {
     const name = modal.value?.trim()
     if (!name) return
     closeModal()
-    await api.mkdir(activePanel, name)
+    await orNotice(api.mkdir(activePanel, name))
     refOf(activePanel)?.reload()
-  }, [modal.value, activePanel])
+  }, [modal.value, activePanel, orNotice])
 
   const handleRenameConfirm = useCallback(async () => {
     const newName = modal.value?.trim()
@@ -301,18 +310,18 @@ export default function App({ captureKeys = true, embedded = false }: AppOptions
     const oldPath = h?.selectedPath()
     if (!newName || !oldPath) return
     closeModal()
-    await api.renameEntry(activePanel, oldPath, newName)
+    await orNotice(api.renameEntry(activePanel, oldPath, newName))
     h?.reload()
-  }, [modal.value, activePanel])
+  }, [modal.value, activePanel, orNotice])
 
   const handleDeleteConfirm = useCallback(async () => {
     const h = refOf(activePanel)
     const paths = h?.selectedPaths() ?? []
     if (paths.length === 0) return
     closeModal()
-    await api.deleteEntries(activePanel, paths)
+    await orNotice(api.deleteEntries(activePanel, paths))
     h?.reload()
-  }, [activePanel])
+  }, [activePanel, orNotice])
 
   const triggerRename = () => {
     const h = refOf(activePanel)
@@ -347,9 +356,9 @@ export default function App({ captureKeys = true, embedded = false }: AppOptions
     const paths = src?.selectedPaths() ?? []
     if (paths.length === 0) { void dialogs.notice('Select an item to copy first.'); return }
     if (dst?.showingSelector()) { void dialogs.notice('Destination panel is on the Select Source page.'); return }
-    await api.copyEntries(activePanel, other(activePanel), paths)
+    await orNotice(api.copyEntries(activePanel, other(activePanel), paths), tr('fm.transfer_error'))
     src?.reload(); dst?.reload()
-  }, [activePanel, dialogs])
+  }, [activePanel, dialogs, orNotice])
 
   const handleMove = useCallback(async () => {
     const src = refOf(activePanel)
@@ -357,9 +366,9 @@ export default function App({ captureKeys = true, embedded = false }: AppOptions
     const paths = src?.selectedPaths() ?? []
     if (paths.length === 0) { void dialogs.notice('Select an item to move first.'); return }
     if (dst?.showingSelector()) { void dialogs.notice('Destination panel is on the Select Source page.'); return }
-    await api.moveEntries(activePanel, other(activePanel), paths)
+    await orNotice(api.moveEntries(activePanel, other(activePanel), paths), tr('fm.transfer_error'))
     src?.reload(); dst?.reload()
-  }, [activePanel, dialogs])
+  }, [activePanel, dialogs, orNotice])
 
   // ── keyboard ────────────────────────────────────────────────────────────────
   useEffect(() => {

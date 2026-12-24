@@ -1201,7 +1201,10 @@ pub fn create_manage_ftp_widget(
             let Some(path) = folder_state.borrow().clone() else {
                 return;
             };
-            folder_title.set_markup(&format!("<b>{}</b>", folder_leaf(&path)));
+            folder_title.set_markup(&format!(
+                "<b>{}</b>",
+                gtk::glib::markup_escape_text(folder_leaf(&path))
+            ));
             while let Some(child) = folder_list.first_child() {
                 folder_list.remove(&child);
             }

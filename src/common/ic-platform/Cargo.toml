@@ -7,7 +7,6 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-ic-model = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 portable-pty = "0.9.0"
 chrono = "0.4"

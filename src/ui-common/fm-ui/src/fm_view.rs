@@ -1,6 +1,7 @@
 #![allow(deprecated)] // adw::MessageDialog / FileChooserNative — modernization tracked separately
 use adw::prelude::*;
 use chrono::TimeZone;
+use futures::future::AbortHandle;
 use relm4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -140,7 +141,7 @@ pub enum FmPanelInput {
         source: SourceInfo,
         select_name: Option<String>,
     },
-    Loading,
+    Loading(AbortHandle),
     LoadFailed {
         message: String,
     },
@@ -303,6 +304,7 @@ pub struct FmPanelModel {
     config: client_config::AppConfig,
     shared: Shared,
     loading: bool,
+    stop_loading: Rc<RefCell<Option<AbortHandle>>>,
     error_message: Option<String>,
     can_hist_back: bool,
     can_hist_forward: bool,
@@ -733,13 +735,12 @@ impl SimpleComponent for FmPanelModel {
         btn_cancel_loading.set_cursor_from_name(Some("pointer"));
         loading_box.append(&btn_cancel_loading);
         stack.add_named(&loading_box, Some("loading"));
+        let stop_loading: Rc<RefCell<Option<AbortHandle>>> = Rc::default();
         {
-            let sender = sender.clone();
-            let stack_weak = stack.downgrade();
+            let stop_loading = stop_loading.clone();
             btn_cancel_loading.connect_clicked(move |_| {
-                let _ = sender.output(FmPanelOutput::Back);
-                if let Some(st) = stack_weak.upgrade() {
-                    st.set_visible_child_name("list-view");
+                if let Some(stop) = stop_loading.borrow().as_ref() {
+                    stop.abort();
                 }
             });
         }
@@ -1726,6 +1727,7 @@ impl SimpleComponent for FmPanelModel {
             config,
             shared,
             loading: false,
+            stop_loading,
             error_message: None,
             can_hist_back: false,
             can_hist_forward: false,
@@ -1890,7 +1892,8 @@ impl SimpleComponent for FmPanelModel {
                 self.listing_generation += 1;
                 self.emit_state_changed(&sender);
             }
-            FmPanelInput::Loading => {
+            FmPanelInput::Loading(stop) => {
+                *self.stop_loading.borrow_mut() = Some(stop);
                 *self.shared.editing_name.borrow_mut() = None;
                 self.views.list_store.remove_all();
                 self.shared.cached_entries.borrow_mut().clear();

@@ -44,10 +44,11 @@ impl RoutingProvider {
     }
 
     pub fn resolve(&self, abs: &str) -> String {
-        let tail = abs.strip_prefix(&self.display_prefix).unwrap_or(abs);
-        let mut parts = fm_core::path::split_joined(&self.rel_prefix);
-        parts.extend(fm_core::path::split_joined(tail));
-        fm_core::path::join_segment_names(&parts)
+        crate::resolve_in_mount(&self.display_prefix, &self.rel_prefix, abs)
+    }
+
+    pub fn reaches(&self, abs: &str) -> bool {
+        crate::path_in_mount(&self.display_prefix, &self.rel_prefix, abs).is_some()
     }
 }
 
@@ -77,14 +78,6 @@ impl FileSystemRpc for RoutingProvider {
         self.provider
             .rename_entry(self.resolve(&path), self.resolve(&new_path))
             .await
-    }
-    async fn duplicate_entry(&self, src: String, dst: String) -> Result<(), AppError> {
-        self.provider
-            .duplicate_entry(self.resolve(&src), self.resolve(&dst))
-            .await
-    }
-    async fn get_permissions(&self, path: String) -> Result<u32, AppError> {
-        self.provider.get_permissions(self.resolve(&path)).await
     }
     async fn set_permissions(&self, path: String, permissions: u32) -> Result<(), AppError> {
         self.provider
@@ -138,7 +131,7 @@ impl FileSystemRpc for RoutingProvider {
         &self,
         path: String,
         size: Option<u64>,
-    ) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
+    ) -> Result<Option<Box<dyn fm_core::rpc::ReadStream>>, AppError> {
         self.provider.open_read(self.resolve(&path), size).await
     }
 
@@ -147,7 +140,7 @@ impl FileSystemRpc for RoutingProvider {
         path: String,
         permissions: Option<u32>,
         size: Option<u64>,
-    ) -> Option<Box<dyn fm_core::rpc::WriteStream>> {
+    ) -> Result<Option<Box<dyn fm_core::rpc::WriteStream>>, AppError> {
         self.provider
             .open_write(self.resolve(&path), permissions, size)
             .await
@@ -200,21 +193,6 @@ impl FileSystemRpc for RoutingProvider {
         self.provider
             .request_file_download(self.resolve(&file_path), transfer_id);
     }
-    fn trigger_file_upload(
-        &self,
-        target_path: String,
-        file_name: String,
-        local_file_path: std::path::PathBuf,
-        transfer_id: uuid::Uuid,
-    ) {
-        self.provider.trigger_file_upload(
-            self.resolve(&target_path),
-            file_name,
-            local_file_path,
-            transfer_id,
-        );
-    }
-
     fn is_local(&self) -> bool {
         self.provider.is_local()
     }

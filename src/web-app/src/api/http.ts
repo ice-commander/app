@@ -44,6 +44,11 @@ export class HttpBackend implements Backend {
     })
   }
 
+  private async carriedOut(url: string, body: unknown): Promise<void> {
+    const { error } = (await this.post(url, body)) as { error?: string }
+    if (error !== undefined) throw new Error(error)
+  }
+
   // ── panel state & navigation ────────────────────────────────────────────────
   fetchState(side: Side): Promise<PanelState> {
     return this.json(`/api/panel/${side}/state`)
@@ -208,10 +213,10 @@ export class HttpBackend implements Backend {
     })
   }
   async deleteEntries(side: Side, paths: string[]): Promise<void> {
-    await this.post(`/api/panel/${side}/delete`, { paths })
+    await this.carriedOut(`/api/panel/${side}/delete`, { paths })
   }
   async mkdir(side: Side, name: string): Promise<void> {
-    await this.post(`/api/panel/${side}/mkdir`, { name })
+    await this.carriedOut(`/api/panel/${side}/mkdir`, { name })
   }
   async openNative(side: Side, path: string): Promise<void> {
     await this.post(`/api/panel/${side}/open-native`, { path })
@@ -220,13 +225,13 @@ export class HttpBackend implements Backend {
     await this.post('/api/windows/close-extra')
   }
   async renameEntry(side: Side, oldPath: string, newName: string): Promise<void> {
-    await this.post(`/api/panel/${side}/rename`, { old_path: oldPath, new_name: newName })
+    await this.carriedOut(`/api/panel/${side}/rename`, { old_path: oldPath, new_name: newName })
   }
   async copyEntries(srcSide: Side, dstSide: Side, paths: string[]): Promise<void> {
-    await this.post(`/api/panel/${dstSide}/copy`, { src_side: srcSide, paths })
+    await this.carriedOut(`/api/panel/${dstSide}/copy`, { src_side: srcSide, paths })
   }
   async moveEntries(srcSide: Side, dstSide: Side, paths: string[]): Promise<void> {
-    await this.post(`/api/panel/${dstSide}/move`, { src_side: srcSide, paths })
+    await this.carriedOut(`/api/panel/${dstSide}/move`, { src_side: srcSide, paths })
   }
 
   // ── operations ──────────────────────────────────────────────────────────────

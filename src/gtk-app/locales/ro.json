@@ -168,6 +168,7 @@
   "fm.refused_body": "Aceste nume nu pot fi scrise aici: %{count}. Elementele omise rămân pe loc, cu tot conținutul lor.",
   "fm.refused_skip": "Omite-le",
   "fm.refused_title": "Nume nepermise pe acest sistem",
+  "fm.retry": "Reîncearcă",
   "fm.scale_status": "Stare: %{files} fișiere, %{dirs} dosare (%{size})",
   "fm.scanning_items": "Se analizează elementele selectate... (se calculează dimensiunea)",
   "fm.starting_transfer": "Se inițiază transferul...",

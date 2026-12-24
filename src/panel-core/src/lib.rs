@@ -18,6 +18,41 @@ pub fn parse_path_to_segments(path: &str) -> Vec<PathSegment> {
     result
 }
 
+pub(crate) fn is_absolute(path: &str) -> bool {
+    path.starts_with('/')
+        || (cfg!(windows)
+            && fm_core::path::split_path(path)
+                .first()
+                .is_some_and(|first| fm_core::path::is_drive_segment(first)))
+}
+
+pub(crate) fn path_in_mount(display: &str, rel: &str, abs: &str) -> Option<String> {
+    use fm_core::path::{is_drive_segment, join_segment_names, split_joined};
+    if !is_absolute(abs) {
+        return None;
+    }
+    let wanted = if split_joined(abs)
+        .first()
+        .is_some_and(|first| is_drive_segment(first))
+        || abs.starts_with('/')
+    {
+        split_joined(abs)
+    } else {
+        fm_core::path::split_path(abs)
+    };
+    let display = split_joined(display);
+    let mount = display.strip_suffix(split_joined(rel).as_slice())?;
+    wanted.strip_prefix(mount).map(join_segment_names)
+}
+
+pub(crate) fn resolve_in_mount(display: &str, rel: &str, abs: &str) -> String {
+    path_in_mount(display, rel, abs).unwrap_or_else(|| {
+        let mut parts = fm_core::path::split_joined(rel);
+        parts.extend(fm_core::path::split_joined(abs));
+        fm_core::path::join_segment_names(&parts)
+    })
+}
+
 pub fn build_segments_to_path(segments: &[PathSegment]) -> String {
     let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
     fm_core::path::join_segment_names(&names)
@@ -745,7 +780,7 @@ mod one_memory {
         assert_eq!(*fs.reads.borrow(), 1);
 
         // The right panel stands in the same folder and is shown from memory.
-        right.show_active().await.expect("the right panel shows");
+        right.go_to_level(0).await.expect("the right panel shows");
         assert_eq!(*fs.reads.borrow(), 1, "the second panel read it again");
         assert_eq!(
             left.path.borrow().active().entries(),
@@ -825,7 +860,7 @@ mod one_memory {
         });
         let rebuilt_fs: Rc<dyn FileSystemRpc> = rebuilt.clone();
         let again = RouterState::new(rebuilt_fs.clone(), rebuilt_fs, "/".to_string());
-        again.show_active().await.expect("shown from memory");
+        again.go_to_level(0).await.expect("shown from memory");
         assert_eq!(*rebuilt.asked.borrow(), 0, "it was shown from memory");
         assert_eq!(
             again.path.borrow().active().shown_as().columns.len(),
@@ -899,7 +934,7 @@ mod one_memory {
         );
 
         // And the next panel to ask reads it for real.
-        left.show_active()
+        left.go_to_level(0)
             .await
             .expect("the left panel looks again");
         assert_eq!(*fs.reads.borrow(), 2);

@@ -279,15 +279,10 @@ impl App {
         let Some(provider) = ic_plugin_host::mount_connection(&conn.kind, &conn.settings) else {
             return self.set_message("No plugin serves this connection", conn.kind.clone());
         };
-        core.set_active_provider(provider.clone(), String::new());
+        let opening =
+            connection_form::opening_path_in(&conn.kind, &conn.settings).unwrap_or_default();
+        core.stand_in(&opening, provider);
         core.showing_selector.set(false);
-        if let Some(rp) =
-            connection_form::opening_path_in(&conn.kind, &conn.settings).filter(|p| p != "/")
-        {
-            let segs = panel_core::parse_path_to_segments(&rp);
-            let levels = panel_core::nav::build_levels(&segs, provider.clone());
-            *core.path.borrow_mut() = panel_core::nav::NavPath::from_levels(levels, provider);
-        }
         if let Err(e) = core.list_active().await {
             self.set_message("Connect failed", e.to_string());
         }

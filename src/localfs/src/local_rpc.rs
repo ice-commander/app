@@ -6,7 +6,7 @@ use ic_platform::fs_local;
 use std::cell::RefCell;
 #[cfg(feature = "gtk")]
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "gtk")]
 use std::sync::OnceLock;
 #[cfg(feature = "gtk")]
@@ -162,29 +162,53 @@ impl fm_core::rpc::WriteStream for LocalWrite {
         self.file.write_all(bytes).await.map_err(AppError::from)
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<(), AppError> {
-        use tokio::io::AsyncWriteExt;
-        self.file.flush().await.map_err(AppError::from)?;
-        #[cfg(unix)]
-        if let Some(mode) = self.permissions {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(mode));
-        }
+    async fn finish(self: Box<Self>) -> Result<(), AppError> {
+        closed(self.file).await?;
+        fs_local::set_mode(&self.path, self.permissions);
         Ok(())
     }
 }
 
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| AppError::Other(format!("disk task: {e}")))?
+        .map_err(AppError::from)
+}
+
+async fn closed(mut file: tokio::fs::File) -> Result<(), AppError> {
+    use tokio::io::AsyncWriteExt;
+    file.flush().await?;
+    let file = file.into_std().await;
+    off_thread(move || fs_local::close_file(file)).await
+}
+
+fn read_whole(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut content = Vec::new();
+    fs_local::open_file(path)?.read_to_end(&mut content)?;
+    Ok(content)
+}
+
+fn write_whole(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs_local::create_file(path)?;
+    file.write_all(content)?;
+    fs_local::close_file(file)
+}
+
 async fn write_reporting(
-    path: &std::path::Path,
+    path: PathBuf,
     content: &[u8],
-    report: &(dyn Fn(u64) + 'static),
+    report: impl Fn(u64),
 ) -> Result<(), AppError> {
     use tokio::io::AsyncWriteExt;
 
     const TURN: usize = 1024 * 1024;
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .map_err(AppError::from)?;
+    let file = off_thread(move || fs_local::create_file(&path)).await?;
+    let mut file = tokio::fs::File::from_std(file);
     let mut written = 0usize;
     while written < content.len() {
         let end = (written + TURN).min(content.len());
@@ -194,8 +218,7 @@ async fn write_reporting(
         written = end;
         report(written as u64);
     }
-    file.flush().await.map_err(AppError::from)?;
-    Ok(())
+    closed(file).await
 }
 
 impl LocalFileSystemRpc {
@@ -223,7 +246,7 @@ impl fm_core::rpc::FileSystemRpc for LocalFileSystemRpc {
         if !blocking {
             return self.read_file(path, progress_callback).await;
         }
-        let res = std::fs::read(PathBuf::from(path)).map_err(AppError::from);
+        let res = read_whole(Path::new(&path)).map_err(AppError::from);
         if let (Ok(bytes), Some(cb)) = (&res, &progress_callback) {
             cb(bytes.len() as u64);
         }
@@ -283,11 +306,7 @@ impl fm_core::rpc::FileSystemRpc for LocalFileSystemRpc {
         let mut path = PathBuf::from(&parent_path);
         path.push(dir_name);
         std::fs::create_dir(&path).map_err(AppError::from)?;
-        #[cfg(unix)]
-        if let Some(mode) = permissions {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-        }
+        fs_local::set_mode(&path, permissions);
         Ok(())
     }
 
@@ -316,14 +335,6 @@ impl fm_core::rpc::FileSystemRpc for LocalFileSystemRpc {
             .map_err(AppError::from)
     }
 
-    async fn duplicate_entry(&self, src: String, dst: String) -> Result<(), AppError> {
-        let src_buf = PathBuf::from(&src);
-        let dst_buf = PathBuf::from(&dst);
-        fs_local::duplicate_local_entry(&src_buf, &dst_buf)
-            .await
-            .map_err(AppError::from)
-    }
-
     fn request_file_download(&self, file_path: String, _transfer_id: uuid::Uuid) {
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open")
@@ -339,28 +350,13 @@ impl fm_core::rpc::FileSystemRpc for LocalFileSystemRpc {
             .spawn();
     }
 
-    fn trigger_file_upload(
-        &self,
-        target_path: String,
-        file_name: String,
-        local_file_path: std::path::PathBuf,
-        _transfer_id: uuid::Uuid,
-    ) {
-        let mut dest_path = PathBuf::from(&target_path);
-        dest_path.push(&file_name);
-
-        crate::spawn_local(async move {
-            let _ = tokio::fs::copy(&local_file_path, &dest_path).await;
-        });
-    }
-
     async fn read_file(
         &self,
         path: String,
         progress_callback: Option<Box<dyn Fn(u64) + 'static>>,
     ) -> Result<Vec<u8>, AppError> {
         let path_buf = PathBuf::from(path);
-        let res = tokio::fs::read(&path_buf).await.map_err(AppError::from);
+        let res = off_thread(move || read_whole(&path_buf)).await;
         if let Ok(ref bytes) = res {
             if let Some(ref cb) = progress_callback {
                 cb(bytes.len() as u64);
@@ -379,35 +375,29 @@ impl fm_core::rpc::FileSystemRpc for LocalFileSystemRpc {
         let path_buf = PathBuf::from(path);
         let len = content.len() as u64;
         const SYNC_WRITE_MAX: usize = 8 * 1024 * 1024;
-        let res = if content.len() <= SYNC_WRITE_MAX {
-            std::fs::write(&path_buf, &content).map_err(AppError::from)
-        } else if let Some(ref cb) = progress_callback {
-            write_reporting(&path_buf, &content, cb).await
-        } else {
-            tokio::fs::write(&path_buf, content)
-                .await
-                .map_err(AppError::from)
+        let report = |stored| {
+            if let Some(cb) = &progress_callback {
+                cb(stored);
+            }
         };
-        if res.is_ok() {
-            #[cfg(unix)]
-            if let Some(mode) = permissions {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path_buf, std::fs::Permissions::from_mode(mode));
-            }
-            if let Some(ref cb) = progress_callback {
-                cb(len);
-            }
+        if content.len() <= SYNC_WRITE_MAX {
+            write_whole(&path_buf, &content)?;
+        } else {
+            write_reporting(path_buf.clone(), &content, report).await?;
         }
-        res
+        fs_local::set_mode(&path_buf, permissions);
+        report(len);
+        Ok(())
     }
 
     async fn open_read(
         &self,
         path: String,
         _size: Option<u64>,
-    ) -> Option<Box<dyn fm_core::rpc::ReadStream>> {
-        let file = tokio::fs::File::open(PathBuf::from(path)).await.ok()?;
-        Some(Box::new(LocalRead { file }))
+    ) -> Result<Option<Box<dyn fm_core::rpc::ReadStream>>, AppError> {
+        let file = off_thread(move || fs_local::open_file(Path::new(&path))).await?;
+        let file = tokio::fs::File::from_std(file);
+        Ok(Some(Box::new(LocalRead { file })))
     }
 
     async fn open_write(
@@ -415,17 +405,18 @@ impl fm_core::rpc::FileSystemRpc for LocalFileSystemRpc {
         path: String,
         permissions: Option<u32>,
         _size: Option<u64>,
-    ) -> Option<Box<dyn fm_core::rpc::WriteStream>> {
+    ) -> Result<Option<Box<dyn fm_core::rpc::WriteStream>>, AppError> {
         let path = PathBuf::from(path);
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let file = tokio::fs::File::create(&path).await.ok()?;
-        Some(Box::new(LocalWrite {
-            file,
+        let wanted = path.clone();
+        let file = off_thread(move || fs_local::create_file(&wanted)).await?;
+        Ok(Some(Box::new(LocalWrite {
+            file: tokio::fs::File::from_std(file),
             path,
             permissions,
-        }))
+        })))
     }
 
     fn is_local(&self) -> bool {

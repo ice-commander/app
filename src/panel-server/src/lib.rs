@@ -754,6 +754,14 @@ pub fn ops_begin(
 }
 
 impl OpGuard {
+    pub fn expect(&self, total_bytes: u64, total_files: usize) {
+        let mut st = ops_state().lock().unwrap();
+        if let Some(e) = st.ops.get_mut(&self.id) {
+            e.op.total_bytes = total_bytes;
+            e.op.total_files = total_files;
+        }
+    }
+
     pub fn update(&self, current_file: &str, done_bytes: u64, done_files: usize) {
         let mut st = ops_state().lock().unwrap();
         if let Some(e) = st.ops.get_mut(&self.id) {
@@ -767,6 +775,40 @@ impl OpGuard {
                 0
             };
         }
+    }
+}
+
+pub async fn carry_out(
+    src: std::rc::Rc<dyn fm_core::rpc::FileSystemRpc>,
+    dest: std::rc::Rc<dyn fm_core::rpc::FileSystemRpc>,
+    paths: Vec<String>,
+    dest_parent: String,
+    is_move: bool,
+) -> ApiResult<()> {
+    let cancellation_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let op = ops_begin(
+        if is_move { "move" } else { "copy" },
+        0,
+        paths.len(),
+        cancellation_flag.clone(),
+    );
+    let request = transfer_core::unattended::Request {
+        paths,
+        dest_parent,
+        is_move,
+        on_error: transfer_core::ErrorAction::Skip,
+        cancellation_flag,
+    };
+    let carried = transfer_core::unattended::carry_out(src, dest, request, |standing| {
+        op.expect(standing.total_bytes, standing.total_files);
+        op.update(&standing.file, standing.done_bytes, standing.done_files);
+    })
+    .await;
+    match carried {
+        Ok(left) if left.is_empty() => Ok(()),
+        Ok(left) => Err(transfer_core::unattended::listed(&left)),
+        Err(common::AppError::Cancelled) => Ok(()),
+        Err(why) => Err(why.to_string()),
     }
 }
 
@@ -969,6 +1011,39 @@ async fn go_forward(side: web::Path<PanelSide>, state: web::Data<ApiState>) -> i
     }
 }
 
+const LONGEST_SILENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+type Awaited = oneshot::Receiver<ApiResult<()>>;
+
+async fn answer_when_done(mut reply: Awaited) -> HttpResponse {
+    match tokio::time::timeout(LONGEST_SILENCE, &mut reply).await {
+        Ok(Ok(Ok(()))) => HttpResponse::Ok().json(serde_json::json!({ "ok": true })),
+        Ok(Ok(Err(e))) => {
+            HttpResponse::InternalServerError().json(serde_json::json!({ "error": e }))
+        }
+        Ok(Err(_)) => HttpResponse::ServiceUnavailable().finish(),
+        Err(_) => HttpResponse::Ok()
+            .content_type("application/json")
+            .streaming(futures::stream::unfold(Some(reply), blank_until_done)),
+    }
+}
+
+async fn blank_until_done(
+    reply: Option<Awaited>,
+) -> Option<(
+    Result<web::Bytes, std::convert::Infallible>,
+    Option<Awaited>,
+)> {
+    let mut reply = reply?;
+    let said = match tokio::time::timeout(LONGEST_SILENCE, &mut reply).await {
+        Ok(Ok(Ok(()))) => serde_json::json!({ "ok": true }),
+        Ok(Ok(Err(e))) => serde_json::json!({ "error": e }),
+        Ok(Err(_)) => serde_json::json!({ "error": "the application has closed" }),
+        Err(_) => return Some((Ok(web::Bytes::from_static(b" ")), Some(reply))),
+    };
+    Some((Ok(web::Bytes::from(said.to_string())), None))
+}
+
 #[derive(Deserialize)]
 struct DeleteBody {
     paths: Vec<String>,
@@ -988,11 +1063,7 @@ async fn delete_entries(
     if state.tx.send(cmd).await.is_err() {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    match reply_rx.await {
-        Ok(Ok(())) => HttpResponse::Ok().json(serde_json::json!({ "ok": true })),
-        Ok(Err(e)) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
-        Err(_) => HttpResponse::ServiceUnavailable().finish(),
-    }
+    answer_when_done(reply_rx).await
 }
 
 #[derive(Deserialize)]
@@ -1014,11 +1085,7 @@ async fn mkdir(
     if state.tx.send(cmd).await.is_err() {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    match reply_rx.await {
-        Ok(Ok(())) => HttpResponse::Ok().json(serde_json::json!({ "ok": true })),
-        Ok(Err(e)) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
-        Err(_) => HttpResponse::ServiceUnavailable().finish(),
-    }
+    answer_when_done(reply_rx).await
 }
 
 #[derive(Deserialize)]
@@ -1042,11 +1109,7 @@ async fn rename_entry(
     if state.tx.send(cmd).await.is_err() {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    match reply_rx.await {
-        Ok(Ok(())) => HttpResponse::Ok().json(serde_json::json!({ "ok": true })),
-        Ok(Err(e)) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
-        Err(_) => HttpResponse::ServiceUnavailable().finish(),
-    }
+    answer_when_done(reply_rx).await
 }
 
 #[derive(Deserialize)]
@@ -1070,11 +1133,7 @@ async fn copy_entries(
     if state.tx.send(cmd).await.is_err() {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    match reply_rx.await {
-        Ok(Ok(())) => HttpResponse::Ok().json(serde_json::json!({ "ok": true })),
-        Ok(Err(e)) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
-        Err(_) => HttpResponse::ServiceUnavailable().finish(),
-    }
+    answer_when_done(reply_rx).await
 }
 
 async fn move_entries(
@@ -1092,11 +1151,7 @@ async fn move_entries(
     if state.tx.send(cmd).await.is_err() {
         return HttpResponse::ServiceUnavailable().finish();
     }
-    match reply_rx.await {
-        Ok(Ok(())) => HttpResponse::Ok().json(serde_json::json!({ "ok": true })),
-        Ok(Err(e)) => HttpResponse::InternalServerError().json(serde_json::json!({ "error": e })),
-        Err(_) => HttpResponse::ServiceUnavailable().finish(),
-    }
+    answer_when_done(reply_rx).await
 }
 
 async fn go_home(side: web::Path<PanelSide>, state: web::Data<ApiState>) -> impl Responder {
@@ -2363,6 +2418,7 @@ pub fn start_api_server(
                     app
                 }
             })
+            .disable_signals()
             .bind((host.as_str(), port));
 
             match result {

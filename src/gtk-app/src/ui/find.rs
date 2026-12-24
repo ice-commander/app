@@ -103,7 +103,7 @@ pub fn show_search_dialog<P: glib::object::IsA<gtk::Window>>(
     let path_label = Label::builder()
         .label(&*crate::i18n::trf(
             "find.starting_from",
-            &[("path", &*(current_path_str).to_string())],
+            &[("path", &gtk::glib::markup_escape_text(&current_path_str))],
         ))
         .use_markup(true)
         .halign(Align::Start)

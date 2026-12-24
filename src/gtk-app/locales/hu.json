@@ -168,6 +168,7 @@
   "fm.refused_body": "Ezek a nevek itt nem írhatók: %{count}. A kihagyott elemek a teljes tartalmukkal együtt a helyükön maradnak.",
   "fm.refused_skip": "Ezek kihagyása",
   "fm.refused_title": "Ezen a rendszeren nem használható nevek",
+  "fm.retry": "Újra",
   "fm.scale_status": "Kijelölve: %{files} fájl, %{dirs} mappa (%{size})",
   "fm.scanning_items": "Kijelölt elemek vizsgálata... (méret számítása)",
   "fm.starting_transfer": "Átvitel indítása...",

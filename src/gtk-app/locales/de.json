@@ -168,6 +168,7 @@
   "fm.refused_body": "Diese Namen können hier nicht geschrieben werden: %{count}. Übersprungenes bleibt samt Inhalt, wo es ist.",
   "fm.refused_skip": "Diese überspringen",
   "fm.refused_title": "Auf diesem System unzulässige Namen",
+  "fm.retry": "Wiederholen",
   "fm.scale_status": "Maßstab: %{files} Dateien, %{dirs} Ordner (%{size})",
   "fm.scanning_items": "Ausgewählte Elemente werden gescannt... (Größenberechnung)",
   "fm.starting_transfer": "Übertragung wird gestartet...",

@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use common::AppError;
+use fm_core::listing::Freshness;
 use fm_core::rpc::FileSystemRpc;
 
 use crate::nav::{NavPath, PathLevel};
@@ -79,7 +80,7 @@ pub struct RouterState {
     pub history: Rc<RefCell<History>>,
     pub last_selected: Rc<RefCell<std::collections::HashMap<String, String>>>,
     pub showing_selector: Rc<Cell<bool>>,
-    pub resolving: Cell<bool>,
+    moves: Cell<u64>,
     pub path: Rc<RefCell<crate::nav::NavPath>>,
     pub on_changed: Rc<RefCell<Option<Box<dyn Fn()>>>>,
 }
@@ -97,7 +98,7 @@ impl RouterState {
             history: Rc::new(RefCell::new(History::new())),
             last_selected: Rc::new(RefCell::new(std::collections::HashMap::new())),
             showing_selector: Rc::new(Cell::new(false)),
-            resolving: Cell::new(false),
+            moves: Cell::new(0),
             path: Rc::new(RefCell::new(crate::nav::NavPath::new(
                 crate::nav::PathLevel::new(
                     root_fs.display_name().unwrap_or_default(),
@@ -119,26 +120,55 @@ impl RouterState {
         }
     }
 
-    pub async fn list_active(&self) -> Result<(), AppError> {
-        self.show_active_contents(fm_core::listing::Freshness::Fresh)
-            .await
+    fn begin_move(&self) -> u64 {
+        self.moves.set(self.moves.get() + 1);
+        self.moves.get()
     }
 
-    /// The same, for a caller that has just read this directory itself — the
-    /// walk that checks a typed path ends on the folder the panel is about to
-    /// show, and reading it twice in one action is waste, not carefulness.
-    async fn show_active_contents(
-        &self,
-        freshness: fm_core::listing::Freshness,
-    ) -> Result<(), AppError> {
-        let (fs, rel) = {
-            let path = self.path.borrow();
-            let a = path.active();
-            (a.fs.clone(), a.relative_path.clone())
-        };
+    fn still_wanted(&self, this_move: u64) -> Result<(), AppError> {
+        if self.moves.get() == this_move {
+            Ok(())
+        } else {
+            Err(AppError::Cancelled)
+        }
+    }
+
+    pub fn give_up_moves(&self) {
+        self.begin_move();
+    }
+
+    pub async fn list_active(&self) -> Result<(), AppError> {
+        let here = self.path.borrow().active().clone();
         // The one memory holds it; the level is a window onto that.
-        fm_core::listing::list(&fs, &rel, freshness).await?;
+        let listed = fm_core::listing::list(&here.fs, &here.relative_path, Freshness::Fresh).await;
+        if !self.path.borrow().active().is_the_same_place(&here) {
+            return Err(AppError::Cancelled);
+        }
+        listed?;
         self.notify_changed();
+        Ok(())
+    }
+
+    async fn reach(&self, to: &NavPath, freshness: Freshness) -> Result<(), AppError> {
+        let this_move = self.begin_move();
+        let at = to.active();
+        let listed = fm_core::listing::list(&at.fs, &at.relative_path, freshness).await;
+        self.still_wanted(this_move)?;
+        listed.map(|_| ())
+    }
+
+    fn settle_in(&self, to: NavPath) {
+        *self.path.borrow_mut() = to;
+        self.record_history_snapshot();
+        self.notify_changed();
+    }
+
+    /// Where the panel stands once a move has failed: the move never happened. Without this the
+    /// state walks on while the screen still shows the folder left behind, and the next step is
+    /// taken from a place the user never saw.
+    async fn move_to(&self, to: NavPath, freshness: Freshness) -> Result<(), AppError> {
+        self.reach(&to, freshness).await?;
+        self.settle_in(to);
         Ok(())
     }
 
@@ -159,30 +189,11 @@ impl RouterState {
         self.list_active().await
     }
 
-    pub(crate) async fn show_active(&self) -> Result<(), AppError> {
-        let loaded = self.path.borrow().active().has_been_read();
-        if loaded {
-            self.notify_changed();
-            Ok(())
-        } else {
-            self.list_active().await
-        }
-    }
-
     pub async fn navigate_typed(&self, input: String) -> Result<bool, AppError> {
-        if self.resolving.get() {
-            return Ok(true);
-        }
-        self.resolving.set(true);
-        let result = self.navigate_typed_inner(input).await;
-        self.resolving.set(false); // cleared on EVERY exit, before any `?` can escape
-        result
-    }
-
-    async fn navigate_typed_inner(&self, input: String) -> Result<bool, AppError> {
         if input.trim().is_empty() {
             return Ok(true);
         }
+        let this_move = self.begin_move();
         let segs = Self::normalize_typed_segments(crate::parse_path_to_segments(input.trim()));
 
         let f0 = self.path.borrow().levels()[0].fs.clone();
@@ -214,10 +225,9 @@ impl RouterState {
             // a moment ago on the way in is the same folder now, and on a
             // server inside an archive each of these used to be the whole
             // container over the network again.
-            if fm_core::listing::list(&fs, &rel, fm_core::listing::Freshness::Remembered)
-                .await
-                .is_ok()
-            {
+            let listed = fm_core::listing::list(&fs, &rel, Freshness::Remembered).await;
+            self.still_wanted(this_move)?;
+            if listed.is_ok() {
                 valid = i + 1;
                 break;
             }
@@ -225,13 +235,14 @@ impl RouterState {
 
         let commit_base = if valid == 0 { f0 } else { walk_base };
         let final_levels = crate::nav::build_levels(&segs[..valid], commit_base.clone());
-        *self.path.borrow_mut() = crate::nav::NavPath::from_levels(final_levels, commit_base);
         self.showing_selector.set(false);
         // The walk above ended on this very folder; showing it does not need
         // to ask again.
-        self.show_active_contents(fm_core::listing::Freshness::Remembered)
-            .await?;
-        self.record_history_snapshot();
+        self.move_to(
+            NavPath::from_levels(final_levels, commit_base),
+            Freshness::Remembered,
+        )
+        .await?;
 
         Ok(valid == segs.len())
     }
@@ -267,63 +278,43 @@ impl RouterState {
         out
     }
 
-    /// Where the panel stands once a move has failed: the move never happened. Without this the
-    /// state walks on while the screen still shows the folder left behind, and the next step is
-    /// taken from a place the user never saw.
-    async fn moved_or_stay(&self, before: crate::nav::NavPath) -> Result<(), AppError> {
-        if let Err(e) = self.show_active().await {
-            *self.path.borrow_mut() = before;
-            return Err(e);
-        }
-        self.record_history_snapshot();
-        Ok(())
-    }
-
     pub async fn go_up(&self) -> Result<(), AppError> {
-        let before = self.path.borrow().clone();
-        if !self.path.borrow_mut().pop() {
+        let mut to = self.path.borrow().clone();
+        if !to.pop() {
             return Ok(());
         }
-        self.moved_or_stay(before).await
+        self.move_to(to, Freshness::Remembered).await
     }
 
     pub async fn go_to_level(&self, idx: usize) -> Result<(), AppError> {
-        let before = self.path.borrow().clone();
-        self.path.borrow_mut().truncate_to(idx);
-        self.moved_or_stay(before).await
+        let mut to = self.path.borrow().clone();
+        to.truncate_to(idx);
+        self.move_to(to, Freshness::Remembered).await
     }
 
     pub async fn enter(&self, name: &str) -> Result<(), AppError> {
         let parent_abs = self.path.borrow().absolute_path();
         self.save_last_selected(parent_abs, name.to_string());
         self.set_selected(Some(name.to_string()));
-        let before = self.path.borrow().clone();
-        {
-            let mut path = self.path.borrow_mut();
-            let (parent_fs, parent_rel) = {
-                let a = path.active();
-                (a.fs.clone(), a.relative_path.clone())
-            };
-            let child_rel = {
-                let mut parts = fm_core::path::split_joined(&parent_rel);
-                parts.push(name);
-                fm_core::path::join_segment_names(&parts)
-            };
-            if let Some(plugin) = fm_core::plugin_fs::filesystem_for(name) {
-                let provider = Rc::new(fm_core::plugin_fs::PluginFsRpc::new(
-                    plugin, child_rel, parent_fs,
-                ));
-                path.push(PathLevel::new(name, "/", provider));
-            } else {
-                path.push(PathLevel::new(name, child_rel, parent_fs));
-            }
+        let mut to = self.path.borrow().clone();
+        let (parent_fs, parent_rel) = {
+            let a = to.active();
+            (a.fs.clone(), a.relative_path.clone())
+        };
+        let child_rel = {
+            let mut parts = fm_core::path::split_joined(&parent_rel);
+            parts.push(name);
+            fm_core::path::join_segment_names(&parts)
+        };
+        if let Some(plugin) = fm_core::plugin_fs::filesystem_for(name) {
+            let provider = Rc::new(fm_core::plugin_fs::PluginFsRpc::new(
+                plugin, child_rel, parent_fs,
+            ));
+            to.push(PathLevel::new(name, "/", provider));
+        } else {
+            to.push(PathLevel::new(name, child_rel, parent_fs));
         }
-        if let Err(e) = self.list_active().await {
-            *self.path.borrow_mut() = before;
-            return Err(e);
-        }
-        self.record_history_snapshot();
-        Ok(())
+        self.move_to(to, Freshness::Fresh).await
     }
 
     pub fn active_provider(&self) -> Rc<dyn FileSystemRpc> {
@@ -338,11 +329,29 @@ impl RouterState {
     pub fn resolve_relative(&self, abs: &str) -> String {
         let path = self.path.borrow();
         let display = path.absolute_path();
-        let rel = path.active().relative_path.clone();
-        let tail = abs.strip_prefix(&display).unwrap_or(abs);
-        let mut parts = fm_core::path::split_joined(&rel);
-        parts.extend(fm_core::path::split_joined(tail));
-        fm_core::path::join_segment_names(&parts)
+        crate::resolve_in_mount(&display, &path.active().relative_path, abs)
+    }
+
+    pub fn provider_for(&self, abs: &str) -> crate::RoutingProvider {
+        let here = crate::RoutingProvider::snapshot(self);
+        if !crate::is_absolute(abs) || here.reaches(abs) {
+            return here;
+        }
+        let root = self.path.borrow().levels()[0].fs.clone();
+        let base = if root.is_root_fs() {
+            self.local_provider.clone()
+        } else {
+            root
+        };
+        let mut above = Self::normalize_typed_segments(crate::parse_path_to_segments(abs));
+        above.pop();
+        let nav =
+            crate::nav::NavPath::from_levels(crate::nav::build_levels(&above, base.clone()), base);
+        crate::RoutingProvider::from_parts(
+            nav.active().fs.clone(),
+            nav.absolute_path(),
+            nav.active().relative_path.clone(),
+        )
     }
 
     pub fn breadcrumb_segments(&self) -> Vec<PathSegment> {
@@ -360,18 +369,18 @@ impl RouterState {
             .collect()
     }
 
-    fn set_root_level(&self, provider: Rc<dyn FileSystemRpc>) {
-        let name = provider.display_name().unwrap_or_default();
-        *self.path.borrow_mut() =
-            crate::nav::NavPath::new(crate::nav::PathLevel::new(name, "/", provider));
+    pub fn stand_in(&self, path: &str, base: Rc<dyn FileSystemRpc>) {
+        self.give_up_moves();
+        let levels = crate::nav::build_levels(&crate::parse_path_to_segments(path), base.clone());
+        *self.path.borrow_mut() = NavPath::from_levels(levels, base);
     }
 
     pub fn reset_to_base(&self) {
-        self.set_root_level(self.base_provider.clone());
+        self.stand_in("/", self.base_provider.clone());
     }
 
     pub fn set_active_provider(&self, provider: Rc<dyn FileSystemRpc>, _mount_point: String) {
-        self.set_root_level(provider);
+        self.stand_in("/", provider);
     }
 
     pub fn record_history_snapshot(&self) {
@@ -380,20 +389,29 @@ impl RouterState {
     }
 
     pub async fn go_back(&self) -> Result<(), AppError> {
-        let restored = self.history.borrow_mut().back();
-        if let Some(nav) = restored {
-            *self.path.borrow_mut() = nav;
-            self.show_active().await?;
-        }
-        Ok(())
+        self.step_through_history(History::back).await
     }
 
     pub async fn go_forward(&self) -> Result<(), AppError> {
-        let restored = self.history.borrow_mut().forward();
-        if let Some(nav) = restored {
-            *self.path.borrow_mut() = nav;
-            self.show_active().await?;
-        }
+        self.step_through_history(History::forward).await
+    }
+
+    async fn step_through_history(
+        &self,
+        step: fn(&mut History) -> Option<NavPath>,
+    ) -> Result<(), AppError> {
+        let (to, index) = {
+            let mut history = self.history.borrow_mut();
+            let standing = history.index;
+            let to = step(&mut history);
+            (to, std::mem::replace(&mut history.index, standing))
+        };
+        let Some(to) = to else {
+            return Ok(());
+        };
+        self.reach(&to, Freshness::Remembered).await?;
+        self.history.borrow_mut().index = index;
+        self.settle_in(to);
         Ok(())
     }
 

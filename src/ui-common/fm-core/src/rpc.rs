@@ -77,36 +77,6 @@ pub trait FileSystemRpc {
         self.read_file(path, progress_callback).await
     }
 
-    fn get_path_segments(&self, path: &str) -> Vec<PathSegment> {
-        let parts: Vec<String> = path
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect();
-        let mut result = Vec::new();
-        let mut current = Vec::new();
-        for p in parts {
-            current.push(p.clone());
-            let target_path = current.join("/");
-            result.push(PathSegment {
-                name: p,
-                #[cfg(target_os = "windows")]
-                path: if target_path.contains(':') {
-                    if target_path.ends_with(':') {
-                        format!("{}/", target_path)
-                    } else {
-                        target_path
-                    }
-                } else {
-                    format!("/{}", target_path)
-                },
-                #[cfg(not(target_os = "windows"))]
-                path: format!("/{}", target_path),
-            });
-        }
-        result
-    }
-
     async fn list_dir(&self, _path: String) -> Result<Vec<RemoteFileEntry>, AppError> {
         Err(AppError::Other("Not implemented".to_string()))
     }
@@ -125,10 +95,6 @@ pub trait FileSystemRpc {
     }
 
     async fn rename_entry(&self, _path: String, _new_path: String) -> Result<(), AppError> {
-        Err(AppError::Other("Not implemented".to_string()))
-    }
-
-    async fn duplicate_entry(&self, _src: String, _dst: String) -> Result<(), AppError> {
         Err(AppError::Other("Not implemented".to_string()))
     }
 
@@ -170,8 +136,12 @@ pub trait FileSystemRpc {
         None
     }
 
-    async fn open_read(&self, _path: String, _size: Option<u64>) -> Option<Box<dyn ReadStream>> {
-        None
+    async fn open_read(
+        &self,
+        _path: String,
+        _size: Option<u64>,
+    ) -> Result<Option<Box<dyn ReadStream>>, AppError> {
+        Ok(None)
     }
 
     async fn open_write(
@@ -179,8 +149,8 @@ pub trait FileSystemRpc {
         _path: String,
         _permissions: Option<u32>,
         _size: Option<u64>,
-    ) -> Option<Box<dyn WriteStream>> {
-        None
+    ) -> Result<Option<Box<dyn WriteStream>>, AppError> {
+        Ok(None)
     }
 
     async fn read_at(&self, _path: String, _offset: u64, _len: usize) -> Result<Vec<u8>, AppError> {
@@ -244,15 +214,6 @@ pub trait FileSystemRpc {
     }
 
     fn request_file_download(&self, _file_path: String, _transfer_id: uuid::Uuid) {}
-
-    fn trigger_file_upload(
-        &self,
-        _target_path: String,
-        _file_name: String,
-        _local_file_path: std::path::PathBuf,
-        _transfer_id: uuid::Uuid,
-    ) {
-    }
 
     fn is_local(&self) -> bool {
         false
@@ -365,113 +326,6 @@ mod tests {
     fn a_filesystem_carries_no_terminal_unless_it_says_so() {
         assert!(!rpc().supports_terminal());
         assert!(!rpc().carries_shell());
-    }
-
-    #[test]
-    fn empty_path_returns_no_segments() {
-        assert!(rpc().get_path_segments("").is_empty());
-    }
-
-    #[test]
-    fn root_slash_returns_no_segments() {
-        assert!(rpc().get_path_segments("/").is_empty());
-    }
-
-    #[test]
-    fn backslash_only_returns_no_segments() {
-        assert!(rpc().get_path_segments("\\").is_empty());
-    }
-
-    #[test]
-    fn single_component_name() {
-        let segs = rpc().get_path_segments("/home");
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].name, "home");
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn single_component_path_unix() {
-        let segs = rpc().get_path_segments("/home");
-        assert_eq!(segs[0].path, "/home");
-    }
-
-    #[test]
-    fn multi_component_names() {
-        let segs = rpc().get_path_segments("/home/user/docs");
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0].name, "home");
-        assert_eq!(segs[1].name, "user");
-        assert_eq!(segs[2].name, "docs");
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn multi_component_cumulative_paths_unix() {
-        let segs = rpc().get_path_segments("/home/user/docs");
-        assert_eq!(segs[0].path, "/home");
-        assert_eq!(segs[1].path, "/home/user");
-        assert_eq!(segs[2].path, "/home/user/docs");
-    }
-
-    #[test]
-    fn trailing_slash_same_as_without() {
-        assert_eq!(
-            rpc().get_path_segments("/home/user/"),
-            rpc().get_path_segments("/home/user"),
-        );
-    }
-
-    #[test]
-    fn double_slashes_collapsed() {
-        assert_eq!(
-            rpc().get_path_segments("//home//user"),
-            rpc().get_path_segments("/home/user"),
-        );
-    }
-
-    #[test]
-    fn backslash_treated_as_separator() {
-        let segs = rpc().get_path_segments("home\\user\\docs");
-        assert_eq!(segs.len(), 3);
-        assert_eq!(segs[0].name, "home");
-        assert_eq!(segs[1].name, "user");
-        assert_eq!(segs[2].name, "docs");
-    }
-
-    #[test]
-    fn mixed_separators_yield_correct_count() {
-        let segs = rpc().get_path_segments("/home\\user/docs");
-        assert_eq!(segs.len(), 3);
-    }
-
-    #[cfg(target_os = "windows")]
-    mod windows_paths {
-        use super::*;
-
-        #[test]
-        fn drive_root_gets_trailing_slash() {
-            let segs = rpc().get_path_segments("C:");
-            assert_eq!(segs.len(), 1);
-            assert_eq!(segs[0].name, "C:");
-            assert_eq!(segs[0].path, "C:/");
-        }
-
-        #[test]
-        fn drive_with_subdirs() {
-            let segs = rpc().get_path_segments("C:\\Users\\foo");
-            assert_eq!(segs.len(), 3);
-            assert_eq!(segs[0].path, "C:/");
-            assert_eq!(segs[1].path, "C:/Users");
-            assert_eq!(segs[2].path, "C:/Users/foo");
-        }
-
-        #[test]
-        fn unc_like_path_no_colon() {
-            let segs = rpc().get_path_segments("/shared/folder");
-            assert_eq!(segs[0].path, "/shared");
-            assert_eq!(segs[1].path, "/shared/folder");
-        }
     }
 
     #[test]

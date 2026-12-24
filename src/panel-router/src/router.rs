@@ -1,9 +1,9 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use client_config::AppConfig;
 use common::AppError;
-use fm_core::rpc::{ContentWait, FileSystemRpc};
+use fm_core::rpc::{ContentWait, FileSystemRpc, RemoteFileEntry};
 use gtk::glib;
 use gtk_fm_ui::{
     BreadcrumbSegment, FileEntry, FmPanelInput, FmPanelModel, FmPanelOutput, SourceInfo,
@@ -108,40 +108,6 @@ fn push_listing(state: &Rc<RouterState>, sender: &relm4::Sender<FmPanelInput>) {
     });
 }
 
-async fn guarded_load<T>(
-    state: &Rc<RouterState>,
-    sender: &relm4::Sender<FmPanelInput>,
-    fut: impl std::future::Future<Output = Result<T, AppError>>,
-) -> Result<T, AppError> {
-    let _ = sender.send(FmPanelInput::Loading);
-    let res = match state.active_provider().content_wait() {
-        ContentWait::Infinite => fut.await,
-        ContentWait::Bounded(d) => {
-            let timer = glib::timeout_future(d);
-            futures::pin_mut!(fut);
-            match futures::future::select(fut, timer).await {
-                futures::future::Either::Left((r, _)) => r,
-                futures::future::Either::Right((_, _)) => Err(AppError::Other(format!(
-                    "Timed out after {}s waiting for the directory listing.",
-                    d.as_secs()
-                ))),
-            }
-        }
-    };
-    match res {
-        Ok(v) => {
-            push_listing(state, sender);
-            Ok(v)
-        }
-        Err(e) => {
-            let _ = sender.send(FmPanelInput::LoadFailed {
-                message: e.to_string(),
-            });
-            Err(e)
-        }
-    }
-}
-
 pub struct PanelRouter {
     pub fm: Controller<FmPanelModel>,
     pub state: Rc<RouterState>,
@@ -149,6 +115,7 @@ pub struct PanelRouter {
     config: AppConfig,
     resource_id: RefCell<String>,
     selection: RefCell<Vec<(String, bool)>>,
+    loads: Cell<u64>,
     show_selector_fn: RefCell<Option<Box<dyn Fn(bool)>>>,
 }
 
@@ -168,6 +135,7 @@ impl PanelRouter {
             config,
             resource_id: RefCell::new("local_fs".to_string()),
             selection: RefCell::new(Vec::new()),
+            loads: Cell::new(0),
             show_selector_fn: RefCell::new(None),
         })
     }
@@ -176,47 +144,92 @@ impl PanelRouter {
         push_listing(&self.state, self.fm.sender());
     }
 
+    async fn load<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, AppError>>,
+    ) -> Result<T, AppError> {
+        let this_load = self.loads.get() + 1;
+        self.loads.set(this_load);
+        let (loading, stop) = futures::future::abortable(async {
+            match self.state.active_provider().content_wait() {
+                ContentWait::Infinite => fut.await,
+                ContentWait::Bounded(d) => {
+                    let timer = glib::timeout_future(d);
+                    futures::pin_mut!(fut);
+                    match futures::future::select(fut, timer).await {
+                        futures::future::Either::Left((r, _)) => r,
+                        futures::future::Either::Right((_, _)) => Err(AppError::Other(format!(
+                            "Timed out after {}s waiting for the directory listing.",
+                            d.as_secs()
+                        ))),
+                    }
+                }
+            }
+        });
+        let _ = self.fm.sender().send(FmPanelInput::Loading(stop));
+        let res = loading.await.unwrap_or_else(|_| {
+            self.state.give_up_moves();
+            Err(AppError::Cancelled)
+        });
+        match &res {
+            Ok(_) => self.render(),
+            Err(AppError::Cancelled) if self.loads.get() != this_load => {}
+            Err(AppError::Cancelled) => self.show_where_it_stands(),
+            Err(e) => {
+                let _ = self.fm.sender().send(FmPanelInput::LoadFailed {
+                    message: e.to_string(),
+                });
+            }
+        }
+        res
+    }
+
+    fn show_where_it_stands(&self) {
+        let has_rows = self.state.path.borrow().active().has_rows_to_draw();
+        if has_rows {
+            self.render();
+        } else {
+            self.clear_history();
+            self.switch_to_selector(true);
+        }
+    }
+
     pub async fn refresh(&self) -> Result<(), AppError> {
-        guarded_load(&self.state, self.fm.sender(), self.state.refresh()).await
+        self.load(self.state.refresh()).await
     }
 
     pub async fn enter(&self, name: &str) -> Result<(), AppError> {
-        guarded_load(&self.state, self.fm.sender(), self.state.enter(name)).await
+        self.load(self.state.enter(name)).await
     }
 
     pub async fn go_up(&self) -> Result<(), AppError> {
-        guarded_load(&self.state, self.fm.sender(), self.state.go_up()).await
+        self.load(self.state.go_up()).await
     }
 
     pub async fn go_to_level(&self, idx: usize) -> Result<(), AppError> {
-        guarded_load(&self.state, self.fm.sender(), self.state.go_to_level(idx)).await
+        self.load(self.state.go_to_level(idx)).await
     }
 
     pub async fn go_back(&self) -> Result<(), AppError> {
-        guarded_load(&self.state, self.fm.sender(), self.state.go_back()).await
+        self.load(self.state.go_back()).await
     }
 
     pub async fn go_forward(&self) -> Result<(), AppError> {
-        guarded_load(&self.state, self.fm.sender(), self.state.go_forward()).await
+        self.load(self.state.go_forward()).await
     }
 
     pub async fn navigate_typed(&self, input: String) -> Result<bool, AppError> {
-        guarded_load(
-            &self.state,
-            self.fm.sender(),
-            self.state.navigate_typed(input),
-        )
-        .await
+        self.load(self.state.navigate_typed(input)).await
     }
 
-    pub fn reset_to_base(&self) {
+    pub fn reset_to_base(self: &Rc<Self>) {
         *self.resource_id.borrow_mut() = "local_fs".to_string();
         self.state.reset_to_base();
         self.relist_spawned();
     }
 
     pub fn set_active_provider(
-        &self,
+        self: &Rc<Self>,
         provider: Rc<dyn FileSystemRpc>,
         resource_id: impl Into<String>,
     ) {
@@ -226,35 +239,26 @@ impl PanelRouter {
     }
 
     pub fn mount_provider(
-        &self,
+        self: &Rc<Self>,
         provider: Rc<dyn FileSystemRpc>,
         resource_id: impl Into<String>,
         path: String,
     ) {
         *self.resource_id.borrow_mut() = resource_id.into();
         self.state.set_active_provider(provider, String::new());
-        let state = self.state.clone();
-        let sender = self.fm.sender().clone();
-        glib::spawn_future_local(async move {
-            let _ = guarded_load(&state, &sender, state.navigate_typed(path)).await;
-        });
+        self.open_path(path);
     }
 
-    pub fn open_local_path(&self, path: String) {
+    pub fn open_local_path(self: &Rc<Self>, path: String) {
         *self.resource_id.borrow_mut() = "local_fs".to_string();
         self.state.reset_to_base();
-        let state = self.state.clone();
-        let sender = self.fm.sender().clone();
-        glib::spawn_future_local(async move {
-            let _ = guarded_load(&state, &sender, state.navigate_typed(path)).await;
-        });
+        self.open_path(path);
     }
 
-    fn relist_spawned(&self) {
-        let state = self.state.clone();
-        let sender = self.fm.sender().clone();
+    fn relist_spawned(self: &Rc<Self>) {
+        let this = self.clone();
         glib::spawn_future_local(async move {
-            let _ = guarded_load(&state, &sender, state.list_active()).await;
+            let _ = this.load(this.state.list_active()).await;
         });
     }
 
@@ -317,7 +321,7 @@ impl PanelRouter {
             self.state.resolve_relative(&src),
             self.state.resolve_relative(&dst),
         );
-        let r = self.state.active_provider().duplicate_entry(s, d).await;
+        let r = transfer_core::unattended::duplicate(self.state.active_provider(), &s, &d).await;
         self.finish_mutation(r, "Duplicate Failed").await;
     }
 
@@ -435,6 +439,10 @@ impl PanelRouter {
         Rc::new(RoutingProvider::snapshot(&self.state))
     }
 
+    pub fn provider_for(&self, path: &str) -> Rc<dyn FileSystemRpc> {
+        Rc::new(self.state.provider_for(path))
+    }
+
     pub fn window(&self) -> Option<gtk::Window> {
         use gtk::prelude::{Cast, WidgetExt};
         self.fm
@@ -544,35 +552,57 @@ impl PanelRouter {
             .collect()
     }
 
+    pub fn chosen(&self) -> Vec<RemoteFileEntry> {
+        let mut chosen = self.selected_rows();
+        chosen.retain(|entry| entry.name != "..");
+        chosen
+    }
+
+    fn selected_rows(&self) -> Vec<RemoteFileEntry> {
+        let entries = self.state.path.borrow().active().entries();
+        let listed: std::collections::HashMap<&str, &RemoteFileEntry> = entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry))
+            .collect();
+        self.selection
+            .borrow()
+            .iter()
+            .map(|(name, is_dir)| match listed.get(name.as_str()) {
+                Some(&entry) => RemoteFileEntry {
+                    is_dir: *is_dir,
+                    ..entry.clone()
+                },
+                None => RemoteFileEntry {
+                    name: name.clone(),
+                    is_dir: *is_dir,
+                    ..Default::default()
+                },
+            })
+            .collect()
+    }
+
     pub fn selected_entries(&self) -> Vec<FileEntry> {
         use chrono::TimeZone;
-        let sel = self.selection.borrow();
-        let nav = self.state.path.borrow();
-        let dir = nav.absolute_path();
-        let entries = nav.active().entries();
-        sel.iter()
-            .map(|(name, is_dir)| {
-                let full = join_display(&dir, name);
-                let extra = entries
-                    .iter()
-                    .find(|e| &e.name == name)
-                    .map(|e| e.extra.clone())
-                    .unwrap_or_default();
-                let (size, date, perms) = entries
-                    .iter()
-                    .find(|e| &e.name == name)
-                    .map(|e| {
-                        let date = match chrono::Local.timestamp_opt(e.modified as i64, 0) {
-                            chrono::LocalResult::Single(dt) if e.modified != 0 => {
-                                dt.format("%Y-%m-%d %H:%M:%S").to_string()
-                            }
-                            _ => String::new(),
-                        };
-                        (e.size, date, e.permissions)
-                    })
-                    .unwrap_or((0, String::new(), None));
-                let entry = FileEntry::new(name, &full, *is_dir, size, &date, perms);
-                entry.set_extra(extra);
+        let dir = self.state.path.borrow().absolute_path();
+        self.selected_rows()
+            .into_iter()
+            .map(|row| {
+                let date = match chrono::Local.timestamp_opt(row.modified as i64, 0) {
+                    chrono::LocalResult::Single(dt) if row.modified != 0 => {
+                        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                    }
+                    _ => String::new(),
+                };
+                let full = join_display(&dir, &row.name);
+                let entry = FileEntry::new(
+                    &row.name,
+                    &full,
+                    row.is_dir,
+                    row.size,
+                    &date,
+                    row.permissions,
+                );
+                entry.set_extra(row.extra);
                 entry
             })
             .collect()
